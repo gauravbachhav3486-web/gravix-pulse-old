@@ -2,7 +2,7 @@
   "name": "gravix-pulse",
   "private": true,
   "version": "1.0.0",
-  "description": "Gravix-Pulse — Stealth AI Interview & Coding Copilot",
+  "description": "Gravix-Pulse — Real-Time AI Meeting, Coding & Mock-Interview Practice Copilot",
   "author": "Gravix-Pulse",
   "type": "module",
   "main": "electron/main.js",

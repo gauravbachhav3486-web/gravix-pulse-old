@@ -5,15 +5,16 @@ import type { RoomPresence } from '../types/copilot';
 
 interface PhoneSyncViewProps {
   roomCode: string;
+  roomToken: string;
   presence: RoomPresence;
   onRegenerateRoom: () => void;
 }
 
-export function PhoneSyncView({ roomCode, presence, onRegenerateRoom }: PhoneSyncViewProps) {
+export function PhoneSyncView({ roomCode, roomToken, presence, onRegenerateRoom }: PhoneSyncViewProps) {
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [copied, setCopied] = useState(false);
 
-  const companionUrl = `${window.location.origin}/?companion=${encodeURIComponent(roomCode)}`;
+  const companionUrl = `${window.location.origin}/?companion=${encodeURIComponent(roomCode)}&token=${encodeURIComponent(roomToken)}`;
 
   useEffect(() => {
     let active = true;
@@ -49,10 +50,10 @@ export function PhoneSyncView({ roomCode, presence, onRegenerateRoom }: PhoneSyn
   return (
     <div className="max-w-4xl mx-auto px-6 py-8 space-y-8">
       <div className="border-b border-slate-800/80 pb-6 space-y-1">
-        <h1 className="text-2xl font-semibold text-white">Second-Device Phone Companion Sync</h1>
+        <h2 className="text-2xl font-semibold text-white">Second-Device Phone Companion Sync</h2>
         <p className="text-sm text-slate-400">
-          When an interview requires sharing your entire desktop screen, stream all live transcripts and AI answers
-          directly to your phone—completely invisible on your shared computer display.
+          Mirror live session transcripts and AI study prompts onto your phone or tablet for distraction-free mock
+          interview practice and clean screen-sharing presentations.
         </p>
       </div>
 
@@ -74,8 +75,8 @@ export function PhoneSyncView({ roomCode, presence, onRegenerateRoom }: PhoneSyn
           )}
 
           <div className="text-center space-y-1">
-            <div className="text-xs text-slate-400">Session Room Code</div>
-            <div className="text-2xl font-mono font-semibold tracking-widest text-white tabular-nums">
+            <div className="text-xs text-slate-400">Private Room ID</div>
+            <div className="text-sm font-mono font-semibold tracking-wider text-white tabular-nums break-all">
               {roomCode}
             </div>
           </div>
@@ -96,7 +97,7 @@ export function PhoneSyncView({ roomCode, presence, onRegenerateRoom }: PhoneSyn
               className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-300 border border-slate-700 hover:border-slate-500 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
             >
               <RefreshCw className="w-3.5 h-3.5" />
-              <span>New Code</span>
+              <span>Rotate Room &amp; Token</span>
             </button>
           </div>
         </div>
@@ -107,7 +108,7 @@ export function PhoneSyncView({ roomCode, presence, onRegenerateRoom }: PhoneSyn
             <div className="flex items-center justify-between border-b border-slate-800 pb-4">
               <div className="flex items-center gap-2.5 text-sm font-medium text-white">
                 <Smartphone className="w-4 h-4 text-indigo-400" />
-                <span>Real-Time Room Connection</span>
+                <span>Authenticated Room Connection</span>
               </div>
               <span
                 className={`text-xs font-mono tabular-nums ${
@@ -134,18 +135,18 @@ export function PhoneSyncView({ roomCode, presence, onRegenerateRoom }: PhoneSyn
             </div>
 
             <div className="space-y-2.5 pt-2 text-sm text-slate-300">
-              <div className="font-medium text-slate-100">How to use during full-screen share:</div>
+              <div className="font-medium text-slate-100">How to pair your second screen:</div>
               <ol className="space-y-2 text-xs text-slate-400 leading-relaxed list-decimal list-inside">
-                <li>Scan the QR code above with your phone camera (no login required).</li>
-                <li>Keep this desktop tab minimized or switched to Panic Camouflage (<kbd className="px-1 py-0.5 rounded bg-slate-800 text-slate-200">Ctrl+Shift+H</kbd>).</li>
-                <li>Audio capture continues silently in the background while live answers stream straight to your phone.</li>
-                <li>Tap <strong className="text-slate-200">Answer Last</strong>, <strong className="text-slate-200">Shorter</strong>, or <strong className="text-slate-200">Code Only</strong> directly from your phone.</li>
+                <li>Scan the QR code above with your phone camera (signed with your private session token).</li>
+                <li>Optionally toggle Focus Notes (<kbd className="px-1 py-0.5 rounded bg-slate-800 text-slate-200">Ctrl+Shift+H</kbd>) to keep your desktop view clutter-free while presenting.</li>
+                <li>Audio transcription continues on your desktop console while live prompts mirror to your phone.</li>
+                <li>Tap <strong className="text-slate-200">Answer Last</strong>, <strong className="text-slate-200">Shorter</strong>, or <strong className="text-slate-200">Code Only</strong> remotely from your phone.</li>
               </ol>
             </div>
           </div>
 
-          <div className="pt-3 border-t border-slate-800/80 text-xs text-slate-500 break-all font-mono">
-            {companionUrl}
+          <div className="pt-3 border-t border-slate-800/80 text-xs text-slate-500">
+            Session token embedded in QR link and masked from display. Use &ldquo;Rotate Room &amp; Token&rdquo; anytime to revoke old links.
           </div>
         </div>
       </div>

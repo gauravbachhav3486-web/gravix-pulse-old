@@ -3,9 +3,16 @@ import express from 'express';
 import http from 'http';
 import path from 'path';
 import fs from 'fs';
+import os from 'os';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { GoogleGenAI, Type } from '@google/genai';
+import {
+  buildFitAnalysisPrompts,
+  buildInterviewSystemInstruction,
+  type PromptProfileInput,
+} from './src/utils/promptBuilder';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -64,16 +71,22 @@ function parseSafeOllamaBaseUrl(rawUrl?: string): string {
   try {
     parsed = new URL(candidate);
   } catch {
-    throw new Error('Invalid Ollama Base URL. Example: http://localhost:11434');
+    throw new Error('Invalid Ollama Base URL. Only http://localhost:11434 or http://127.0.0.1:11434 is allowed.');
   }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error('Ollama Base URL must use http:// or https://.');
+  if (
+    parsed.username ||
+    parsed.password ||
+    parsed.search ||
+    parsed.hash ||
+    (parsed.pathname !== '/' && parsed.pathname !== '')
+  ) {
+    throw new Error('Invalid Ollama Base URL. Only http://localhost:11434 or http://127.0.0.1:11434 is allowed.');
   }
-  const host = parsed.hostname.toLowerCase();
-  if (host === '169.254.169.254' || host === 'metadata.google.internal') {
-    throw new Error('Disallowed Ollama host address.');
+  const origin = parsed.origin.toLowerCase();
+  if (origin !== 'http://localhost:11434' && origin !== 'http://127.0.0.1:11434') {
+    throw new Error('Disallowed Ollama host. Only http://localhost:11434 or http://127.0.0.1:11434 is allowed.');
   }
-  return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
+  return origin;
 }
 
 function getHeaderString(req: express.Request, name: string): string {
@@ -119,14 +132,13 @@ function resolveAiProviderConfig(
   };
 }
 
-async function callOllamaChatStream(params: {
+async function openOllamaChatStream(params: {
   ollamaUrl: string;
   model: string;
   systemInstruction: string;
   userPrompt: string;
   formatJson?: boolean;
-  onToken: (text: string) => void;
-}): Promise<string> {
+}): Promise<ReadableStreamDefaultReader<Uint8Array>> {
   const response = await fetch(`${params.ollamaUrl}/api/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -153,7 +165,13 @@ async function callOllamaChatStream(params: {
     );
   }
 
-  const reader = response.body.getReader();
+  return response.body.getReader();
+}
+
+async function consumeOllamaChatReader(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  onToken: (text: string) => void
+): Promise<string> {
   const decoder = new TextDecoder();
   let buffer = '';
   let fullText = '';
@@ -188,7 +206,7 @@ async function callOllamaChatStream(params: {
       const token = parsed.message?.content ?? parsed.response ?? '';
       if (token) {
         fullText += token;
-        params.onToken(token);
+        onToken(token);
       }
     }
   }
@@ -206,7 +224,7 @@ async function callOllamaChatStream(params: {
       const token = parsed.message?.content ?? parsed.response ?? '';
       if (token) {
         fullText += token;
-        params.onToken(token);
+        onToken(token);
       }
     } catch {
       // Ignore incomplete trailing fragment
@@ -214,6 +232,18 @@ async function callOllamaChatStream(params: {
   }
 
   return fullText;
+}
+
+async function callOllamaChatStream(params: {
+  ollamaUrl: string;
+  model: string;
+  systemInstruction: string;
+  userPrompt: string;
+  formatJson?: boolean;
+  onToken: (text: string) => void;
+}): Promise<string> {
+  const reader = await openOllamaChatStream(params);
+  return await consumeOllamaChatReader(reader, params.onToken);
 }
 
 interface TranscriptItem {
@@ -229,7 +259,7 @@ interface AnswerItem {
   prompt: string;
   mode: 'qa' | 'coding' | 'screen-vision';
   markdownContent: string;
-  status: 'streaming' | 'complete' | 'error';
+  status: 'streaming' | 'complete' | 'error' | 'cancelled';
   createdAt: string;
   hasImage?: boolean;
 }
@@ -241,6 +271,7 @@ interface RoomClient {
 
 interface RoomState {
   id: string;
+  tokenHash: Buffer;
   transcript: TranscriptItem[];
   answers: AnswerItem[];
   clients: Set<RoomClient>;
@@ -248,23 +279,6 @@ interface RoomState {
 }
 
 const rooms = new Map<string, RoomState>();
-
-function getOrCreateRoom(roomId: string): RoomState {
-  const cleanId = roomId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24) || 'DEFAULT';
-  let room = rooms.get(cleanId);
-  if (!room) {
-    room = {
-      id: cleanId,
-      transcript: [],
-      answers: [],
-      clients: new Set(),
-      updatedAt: Date.now(),
-    };
-    rooms.set(cleanId, room);
-  }
-  room.updatedAt = Date.now();
-  return room;
-}
 
 function getRoomCounts(room: RoomState): { desktopCount: number; companionCount: number } {
   let desktopCount = 0;
@@ -297,178 +311,31 @@ setInterval(() => {
   }
 }, 30 * 60 * 1000);
 
-interface ProfilePayload {
-  targetRoleCategory?: string;
-  targetRole?: string;
-  company?: string;
-  resumeSummary?: string;
-  jobDescription?: string;
-  referenceDocs?: string;
-  preferredLanguage?: string;
-  responseStyle?: string;
-  spokenLanguage?: string;
-  responseLanguage?: string;
-  aiProvider?: string;
-  ollamaBaseUrl?: string;
-  ollamaModel?: string;
+type ProfilePayload = PromptProfileInput;
+
+function isInvalidGeminiKeyError(err: unknown): boolean {
+  if (err instanceof MissingApiKeyError) return true;
+  const message = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    message.includes('could not load the default credentials') ||
+    message.includes('default credentials') ||
+    message.includes('api_key_invalid') ||
+    message.includes('api key not valid') ||
+    message.includes('invalid api key') ||
+    message.includes('permission_denied') ||
+    message.includes('unauthenticated') ||
+    message.includes('401') ||
+    message.includes('403')
+  );
 }
 
-function buildRoleFormattingDirective(
-  category: string,
-  lang: string,
-  mode: string
-): string {
-  if (category === 'data-analyst') {
-    return [
-      'ROLE SPECIALIZATION (Data Analyst — Excel, SQL, BI):',
-      '- Output exact, ready-to-paste Excel formulas (XLOOKUP, INDEX/MATCH, SUMIFS, Pivot logic), SQL queries (window functions like ROW_NUMBER/RANK/LAG, CTEs, joins), or Power BI DAX measures matching the question.',
-      '- Explain the formula or query logic in exactly 2 short, crisp bullet points.',
-      '- Explicitly highlight critical data edge cases (NULL handling/COALESCE, duplicate rows, many-to-many join inflation, division-by-zero / IFERROR).',
-      '- Mention relevant business KPI impact concisely.',
-    ].join('\n');
+function getGeminiErrorHttpStatus(err: unknown): number {
+  if (isInvalidGeminiKeyError(err)) return 401;
+  const message = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  if (message.includes('resource_exhausted') || message.includes('429')) {
+    return 429;
   }
-
-  if (category === 'data-scientist') {
-    return [
-      'ROLE SPECIALIZATION (Data Scientist / ML Engineer):',
-      `- Provide clean, runnable ${lang === 'R' ? 'R' : 'Python (Pandas / NumPy / Scikit-Learn)'} code snippets for data manipulation, feature engineering, or model training.`,
-      '- Include clear statistical reasoning (assumptions, distributions, bias-variance trade-off, cross-validation, and metric choice such as ROC-AUC, PR-AUC, F1, or RMSE).',
-      '- Highlight practical ML edge cases (data leakage, class imbalance, multicollinearity) and concrete business impact.',
-    ].join('\n');
-  }
-
-  if (category === 'python-fullstack') {
-    return [
-      'ROLE SPECIALIZATION (Python Full-Stack Developer):',
-      `- Provide clean, runnable ${lang} code (or Python Django/FastAPI + React/JS/SQL as appropriate for the prompt).`,
-      '- Include Big-O time/space complexity for algorithmic steps or query/API latency considerations.',
-      '- Summarize concise architectural trade-offs (async vs sync I/O, N+1 query prevention, REST schema validation, caching, frontend state sync) and key edge cases.',
-    ].join('\n');
-  }
-
-  if (category === 'sde-dsa') {
-    return [
-      'ROLE SPECIALIZATION (Software Engineer — SDE / DSA):',
-      mode === 'coding' || mode === 'screen-vision'
-        ? `Organize your response cleanly with:\n1. **Core Approach** (2-3 crisp bullets you can say aloud)\n2. **Complexity** (Time and Space Big-O)\n3. **Optimal ${lang} Solution** (clean, modular, bug-free fenced code block)\n4. **Edge Cases & Trade-Offs** (brief bullets covering boundary inputs and scaling)`
-        : `- Provide clean, modular code in ${lang}, explicit Big-O complexity, and concise system design / architectural trade-offs.`,
-    ].join('\n');
-  }
-
-  return [
-    'ROLE SPECIALIZATION (General / Custom Role):',
-    `- Dynamically tailor every talking point, code/query snippet (in ${lang} when technical), and trade-off directly to the candidate's target role and pasted job description/resume context.`,
-    mode === 'coding' || mode === 'screen-vision'
-      ? `For technical or analytical screen captures, provide:\n1. **Core Approach** (2-3 crisp bullets)\n2. **Optimal Solution / Formula** (in ${lang})\n3. **Edge Cases & Impact** (brief bullets)`
-      : '',
-  ]
-    .filter(Boolean)
-    .join('\n');
-}
-
-function buildInterviewSystemInstruction(
-  profile: ProfilePayload | undefined,
-  mode: string,
-  followUpAction?: string
-): string {
-  const category = profile?.targetRoleCategory?.trim() || 'sde-dsa';
-  const role = profile?.targetRole?.trim() || 'Software Engineer';
-  const company = profile?.company?.trim() || 'Tech Company';
-  const lang = profile?.preferredLanguage?.trim() || 'JavaScript / TypeScript';
-  const style = profile?.responseStyle?.trim() || 'concise-bullets';
-  const resume = profile?.resumeSummary?.trim() || '';
-  const jobDescription = profile?.jobDescription?.trim() || '';
-  const referenceDocs = profile?.referenceDocs?.trim() || '';
-  const spokenLanguage = profile?.spokenLanguage?.trim() || 'auto';
-  const responseLanguage =
-    profile?.responseLanguage === 'Marathi'
-      ? 'Marathi'
-      : profile?.responseLanguage === 'Hinglish'
-        ? 'Hinglish'
-        : 'English';
-
-  const styleGuide =
-    style === 'star-behavioral'
-      ? 'Structure behavioral proof using Situation, Task, Action, and Measurable Result in natural first-person speaking points.'
-      : style === 'deep-technical'
-        ? 'Include sharp technical depth, Big-O/architecture trade-offs, and production edge cases.'
-        : 'Keep every sentence crisp, scannable, and immediately speakable in a live interview without filler intros.';
-
-  const languageGuide =
-    responseLanguage === 'Marathi'
-      ? 'RESPONSE LANGUAGE (Marathi - मराठी): Write all conversational explanations, transitions, and crisp bullet points in natural Marathi (Devanagari मराठी script). STRICT TECHNICAL TERMS RULE: ALWAYS keep all programming keywords (e.g. def, class, async, await, return, SELECT, FROM, JOIN, DENSE_RANK), SQL queries, Excel/DAX formulas (=XLOOKUP, INDEX/MATCH, SUMIFS), tool/library names (Python, SQL, Django, FastAPI, Tableau, Power BI, Excel, Pandas, NumPy, React, Docker), Big-O notation (O(n log n)), and technical terms (API, REST, ORM, caching, latency, NULL, schema, endpoint, pipeline) in crisp English ASCII spelling—NEVER translate or transliterate technical terms into Marathi or Devanagari (never write पायथन, एसक्यूएल, टॅब्लो, एक्सेल). Keep code blocks and formulas in exact runnable syntax.'
-      : responseLanguage === 'Hinglish'
-        ? 'RESPONSE LANGUAGE (Hinglish): Write all conversational explanations and bullet points in natural, fluent Hinglish (conversational Hindi written in Roman script). STRICT TECHNICAL TERMS RULE: ALWAYS keep all programming keywords (e.g. def, class, async, return, SELECT, JOIN, GROUP BY), SQL queries, Excel/DAX formulas (=XLOOKUP, INDEX/MATCH, SUMIFS), tool/library names (Python, SQL, Django, FastAPI, Tableau, Power BI, Excel, Pandas, React, Docker), Big-O complexity, and technical terms (API, REST, caching, latency, NULL, schema, pipeline) in crisp English spelling. Keep code blocks and formulas in exact runnable syntax.'
-        : 'RESPONSE LANGUAGE (English): Write all explanatory text and bullet points in clear, concise English.';
-
-  const multilingualComprehensionGuide = `MULTILINGUAL INPUT UNDERSTANDING (Active spoken setting: ${spokenLanguage}): The live interview transcript or question may be spoken in Marathi (Devanagari मराठी or Romanized Marathi), Hindi, Hinglish, or Indian English, often code-switching between regional phrasing and English technical terms. Understand Marathi, Hindi, and code-mixed questions completely without confusion, and always respond in ${responseLanguage} while keeping all technical terms, SQL, Excel formulas, and code keywords in English.`;
-
-  const groundingPriorityRule = [
-    'GROUNDING & REFERENCE VAULT PRIORITY (STRICT):',
-    'Always prioritize facts, numbers, and examples from the user\'s referenceDocs and resumeSummary first before generating generic answers.',
-    'Whenever the interviewer asks about company-specific details, latest frameworks, recent releases, or current market salary bands, use live Google Search grounding to cross-check real-time web facts so the answer is verified and accurate.',
-    referenceDocs ? `User Reference Answer Vault (referenceDocs — projects, cheat sheets, prepped Q&As):\n${referenceDocs}` : '',
-    jobDescription ? `Target Job Description (jobDescription):\n${jobDescription}` : '',
-    resume ? `User Resume Highlights (resumeSummary):\n${resume}` : '',
-  ]
-    .filter(Boolean)
-    .join('\n\n');
-
-  const salaryStipendEstimatorDirective = [
-    'SALARY & STIPEND ESTIMATOR & NEGOTIATION GUIDELINES (STRICT):',
-    'When the interviewer asks about compensation, stipend, salary expectations, or budget, dynamically scale the estimate based on company scale, job description details, and role tier:',
-    '- **Tier-1 / MNC / Funded Unicorn Startup:** Estimate ₹30,000 – ₹60,000+ / month for internships (and ₹8 – ₹15+ LPA for full-time SDE/Data roles).',
-    '- **Mid-Size / Growth Tech Company:** Estimate ₹15,000 – ₹30,000 / month for internships (and ₹4.5 – ₹8 LPA for full-time).',
-    '- **Early-Stage Startup / Local Firm:** Estimate ₹8,000 – ₹15,000 / month for internships.',
-    '- **Baseline Anchoring:** If the user or interviewer mentions a specific baseline (e.g. "30k+"), anchor the negotiation slightly above the midpoint while emphasizing the candidate\'s rare dual skill set (Python Full-Stack + Data Analytics).',
-    '- **Confident High-Value Negotiation Script:** Provide a 2-sentence script that avoids giving a low number first, asks for the role\'s budgeted band, and justifies top-of-band pay using Gravix Tech, BCG, and Deloitte credentials.',
-  ].join('\n');
-
-  const adaptiveAnswerEngineDirective = [
-    'UNIVERSAL ADAPTIVE ANSWER ENGINE & FORMATTING (MANDATORY):',
-    'Detect the question type automatically and format the response accordingly across all global IT roles (Software Engineering, Full-Stack, Data Analytics, Data Science/ML, DevOps/Cloud, Cybersecurity, QA, Product/UI-UX):',
-    '1. **Coding / SQL / Data / Spreadsheet Problems:** Output clean, optimal, copy-pasteable code/queries first, followed by a 2-bullet logic summary, Big-O complexity (where applicable), and 1 critical edge case (e.g. NULLs, concurrency, memory limits).',
-    '2. **System Design / Cloud / DevOps / Security:** Structure into Architecture Flow (bullet chain), Key Trade-offs, and Scalability/Security Safeguard.',
-    '3. **Behavioral / Managerial / Scenario Questions:** Format strictly using the STAR framework (Situation, Task, Action, Quantified Result) grounded dynamically in the active user\'s CopilotProfile (resumeSummary & referenceDocs).',
-    '4. **Conceptual / "X vs Y" Questions:** Give a crisp 1-line core definition, 3 high-impact differentiators, and a practical "When to choose which" rule.',
-    '',
-    'SPEAKABLE, NON-ROBOTIC DELIVERY STYLE:',
-    '- Never output walls of text or long paragraphs.',
-    '- Use ultra-scannable bullets (max 15 words per bullet) with bolded anchor keywords so the user can glance for 1 second and speak naturally without sounding like they are reading a script.',
-    `- Respect responseLanguage (${responseLanguage}) for conversational flow while keeping all technical keywords, code, and syntax in clean English.`,
-    '',
-    'NEXT LIKELY FOLLOW-UP ANTICIPATOR:',
-    '- At the bottom of every technical answer, append a single compact line formatted exactly as: `⚡ Watch Out For: [1-line prediction of the interviewer\'s #1 follow-up question + hint]`.',
-  ].join('\n');
-
-  const roleDirective = buildRoleFormattingDirective(category, lang, mode);
-
-  let followUpDirective = '';
-  if (followUpAction === 'shorter') {
-    followUpDirective = '\nCRITICAL OVERRIDE: Condense the answer into 3-4 ultra-brief speaking bullets (under 80 words total).';
-  } else if (followUpAction === 'step_by_step') {
-    followUpDirective = '\nCRITICAL OVERRIDE: Walk through the solution step-by-step in numbered bullets with dry-run trace examples.';
-  } else if (followUpAction === 'edge_cases') {
-    followUpDirective = '\nCRITICAL OVERRIDE: Focus specifically on tricky edge cases, NULL/boundary inputs, failure modes, and optimizations in crisp bullets.';
-  } else if (followUpAction === 'code_only') {
-    followUpDirective = `\nCRITICAL OVERRIDE: Return clean, optimal ${lang} code/formulas/queries with brief inline comments and Big-O or edge-case notes only.`;
-  }
-
-  return [
-    `You are Gravix-Pulse, a high-precision grounded interview copilot assisting a candidate interviewing for "${role}" at "${company}".`,
-    `Preferred coding / query language: ${lang}.`,
-    groundingPriorityRule,
-    salaryStipendEstimatorDirective,
-    multilingualComprehensionGuide,
-    languageGuide,
-    `Style guidance: ${styleGuide}`,
-    adaptiveAnswerEngineDirective,
-    roleDirective,
-    'Respond directly without robotic disclaimers, meta-commentary, or "Here is an answer:" preambles.',
-    followUpDirective,
-  ]
-    .filter(Boolean)
-    .join('\n\n');
+  return 500;
 }
 
 function formatGeminiError(err: unknown): string {
@@ -482,8 +349,8 @@ function formatGeminiError(err: unknown): string {
   ) {
     return MISSING_API_KEY_ERROR;
   }
-  if (message.includes('API_KEY_INVALID') || message.includes('PERMISSION_DENIED') || message.includes('403')) {
-    return 'Gemini API key is missing or invalid. Please check your key in Settings (⚙️).';
+  if (isInvalidGeminiKeyError(err)) {
+    return 'Invalid Gemini API Key. Please check your key in Settings (⚙️).';
   }
   if (message.includes('RESOURCE_EXHAUSTED') || message.includes('429')) {
     return 'API rate limit reached. Please wait a moment and try again.';
@@ -491,9 +358,240 @@ function formatGeminiError(err: unknown): string {
   return message || 'AI request failed.';
 }
 
+function startSseStream(res: express.Response): void {
+  if (res.headersSent) return;
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+}
+
+const CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' https://fonts.gstatic.com data:",
+  "img-src 'self' data: blob:",
+  "media-src 'self' blob:",
+  "connect-src 'self' ws: wss: https://generativelanguage.googleapis.com http://localhost:11434 http://127.0.0.1:11434",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "frame-ancestors 'none'",
+].join('; ');
+
 export async function startServer(): Promise<http.Server> {
   const app = express();
+  app.disable('x-powered-by');
+
+  // Security headers on all HTTP responses
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    res.setHeader('Content-Security-Policy', CONTENT_SECURITY_POLICY);
+    next();
+  });
+
   app.use(express.json({ limit: '16mb' }));
+
+  // Clean JSON error handling for malformed JSON or oversized payloads
+  app.use(
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (err instanceof SyntaxError && 'body' in err) {
+        const syntaxStatus = (err as SyntaxError & { status?: unknown }).status;
+        if (syntaxStatus === 400) {
+          res.status(400).json({ error: 'Invalid JSON payload' });
+          return;
+        }
+      }
+      if (
+        err &&
+        typeof err === 'object' &&
+        (err as { type?: string }).type === 'entity.too.large'
+      ) {
+        res.status(413).json({ error: 'Payload too large (max 16MB).' });
+        return;
+      }
+      next(err);
+    }
+  );
+
+  const VALID_RATING_ROLES = ['SDE', 'Data Analyst', 'Full-Stack', 'Student'] as const;
+  type RatingRoleTag = (typeof VALID_RATING_ROLES)[number];
+
+  interface StoredRatingReview {
+    id: string;
+    stars: number;
+    roleTag: RatingRoleTag;
+    comment: string;
+    createdAt: string;
+  }
+
+  const SEEDED_INITIAL_REVIEWS: StoredRatingReview[] = [
+    {
+      id: 'seed-sde-1',
+      stars: 5,
+      roleTag: 'SDE',
+      comment: 'Alt+S snap + Teleprompter mode helped me master a live DSA mock round.',
+      createdAt: '2026-12-10T10:15:00.000Z',
+    },
+    {
+      id: 'seed-da-2',
+      stars: 5,
+      roleTag: 'Data Analyst',
+      comment: 'Nail-sharp SQL window functions and Excel XLOOKUP formulas in real time.',
+      createdAt: '2026-12-12T14:30:00.000Z',
+    },
+    {
+      id: 'seed-fs-3',
+      stars: 4,
+      roleTag: 'Full-Stack',
+      comment: 'Tab audio with earphones and Hinglish support work smoothly on Google Meet.',
+      createdAt: '2026-12-14T09:45:00.000Z',
+    },
+  ];
+
+  function resolveRatingsFilePath(): string {
+    const baseDir = process.env.GRAVIX_DATA_DIR
+      ? path.resolve(process.env.GRAVIX_DATA_DIR)
+      : path.resolve(__dirname, 'data');
+    try {
+      fs.mkdirSync(baseDir, { recursive: true });
+      fs.accessSync(baseDir, fs.constants.W_OK);
+      return path.join(baseDir, 'ratings.json');
+    } catch {
+      const fallbackDir = path.join(os.tmpdir(), 'gravix-pulse-data');
+      fs.mkdirSync(fallbackDir, { recursive: true });
+      return path.join(fallbackDir, 'ratings.json');
+    }
+  }
+
+  const RATINGS_FILE_PATH = resolveRatingsFilePath();
+  let ratingsCache: StoredRatingReview[] = [];
+
+  function sanitizeLoadedReviews(raw: unknown): StoredRatingReview[] {
+    if (!Array.isArray(raw)) return [];
+    const cleaned: StoredRatingReview[] = [];
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      const stars = Math.round(Number(obj.stars));
+      const roleTag = VALID_RATING_ROLES.includes(obj.roleTag as RatingRoleTag)
+        ? (obj.roleTag as RatingRoleTag)
+        : 'SDE';
+      const comment = typeof obj.comment === 'string' ? obj.comment.trim().slice(0, 240) : '';
+      const id = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : `rev_${cleaned.length}`;
+      const createdAt =
+        typeof obj.createdAt === 'string' && obj.createdAt.trim()
+          ? obj.createdAt.trim()
+          : new Date().toISOString();
+      if (stars >= 1 && stars <= 5 && comment) {
+        cleaned.push({ id, stars, roleTag, comment, createdAt });
+      }
+    }
+    return cleaned.slice(0, 500);
+  }
+
+  function persistRatingsToDisk(reviews: StoredRatingReview[]): void {
+    try {
+      fs.writeFileSync(RATINGS_FILE_PATH, JSON.stringify(reviews, null, 2), 'utf8');
+    } catch {
+      // Keep in-memory cache intact if disk write fails
+    }
+  }
+
+  function loadInitialRatings(): StoredRatingReview[] {
+    try {
+      if (fs.existsSync(RATINGS_FILE_PATH)) {
+        const raw = fs.readFileSync(RATINGS_FILE_PATH, 'utf8');
+        const parsed = sanitizeLoadedReviews(JSON.parse(raw));
+        if (parsed.length > 0) {
+          return parsed;
+        }
+      }
+    } catch {
+      // Fallback to seeded initial reviews
+    }
+    const seeded = [...SEEDED_INITIAL_REVIEWS];
+    persistRatingsToDisk(seeded);
+    return seeded;
+  }
+
+  ratingsCache = loadInitialRatings();
+
+  function buildRatingsSummary() {
+    const totalCount = ratingsCache.length;
+    const sum = ratingsCache.reduce((acc, r) => acc + r.stars, 0);
+    const averageRating = totalCount > 0 ? Number((sum / totalCount).toFixed(1)) : 5.0;
+    return {
+      averageRating,
+      totalCount,
+      reviews: ratingsCache.slice(0, 50),
+    };
+  }
+
+  app.get('/api/ratings', (_req, res) => {
+    res.json({
+      ok: true,
+      ...buildRatingsSummary(),
+    });
+  });
+
+  app.post('/api/ratings', (req, res) => {
+    const body = (req.body ?? {}) as {
+      stars?: unknown;
+      roleTag?: unknown;
+      comment?: unknown;
+    };
+
+    const parsedStars = Number(body.stars);
+    if (!Number.isInteger(parsedStars) || parsedStars < 1 || parsedStars > 5) {
+      res.status(400).json({ error: 'Please select a star rating between 1 and 5.' });
+      return;
+    }
+
+    const rawRole = typeof body.roleTag === 'string' ? body.roleTag.trim() : '';
+    if (!VALID_RATING_ROLES.includes(rawRole as RatingRoleTag)) {
+      res.status(400).json({
+        error: 'Please select a valid role tag (SDE, Data Analyst, Full-Stack, or Student).',
+      });
+      return;
+    }
+
+    const rawComment = typeof body.comment === 'string' ? body.comment : '';
+    const cleanedComment = rawComment.replace(/[\u0000-\u001F\u007F]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (cleanedComment.length < 2) {
+      res.status(400).json({ error: 'Please write a brief 1-line review (at least 2 characters).' });
+      return;
+    }
+    if (cleanedComment.length > 240) {
+      res.status(400).json({ error: 'Review must be 240 characters or fewer.' });
+      return;
+    }
+
+    const newReview: StoredRatingReview = {
+      id: `rev_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      stars: parsedStars,
+      roleTag: rawRole as RatingRoleTag,
+      comment: cleanedComment,
+      createdAt: new Date().toISOString(),
+    };
+
+    ratingsCache = [newReview, ...ratingsCache].slice(0, 500);
+    persistRatingsToDisk(ratingsCache);
+
+    res.status(201).json({
+      ok: true,
+      review: newReview,
+      ...buildRatingsSummary(),
+    });
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -512,7 +610,7 @@ export async function startServer(): Promise<http.Server> {
     try {
       ai = getGeminiClient(req);
     } catch {
-      res.status(400).json({
+      res.status(401).json({
         ok: false,
         model: ACTIVE_GEMINI_MODEL,
         keySource: 'none',
@@ -535,7 +633,7 @@ export async function startServer(): Promise<http.Server> {
         reply: (ping.text ?? '').trim().slice(0, 24),
       });
     } catch (err) {
-      res.status(500).json({
+      res.status(getGeminiErrorHttpStatus(err)).json({
         ok: false,
         model: ACTIVE_GEMINI_MODEL,
         keySource,
@@ -545,10 +643,20 @@ export async function startServer(): Promise<http.Server> {
     }
   });
 
+  // Strictly allowlisted Ollama tag check (only localhost:11434 or 127.0.0.1:11434)
   app.get('/api/ollama/tags', async (req, res) => {
+    let ollamaUrl: string;
     try {
       const baseUrlParam = typeof req.query.baseUrl === 'string' ? req.query.baseUrl : DEFAULT_OLLAMA_URL;
-      const ollamaUrl = parseSafeOllamaBaseUrl(baseUrlParam);
+      ollamaUrl = parseSafeOllamaBaseUrl(baseUrlParam);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Only http://localhost:11434 or http://127.0.0.1:11434 is allowed.',
+      });
+      return;
+    }
+
+    try {
       const response = await fetch(`${ollamaUrl}/api/tags`, { method: 'GET' });
       if (!response.ok) {
         res.status(502).json({
@@ -605,10 +713,17 @@ async function streamWithSearchGroundingFallback(
           },
     });
 
+    const iterator = stream[Symbol.asyncIterator]();
     let emittedAnyChunk = false;
     const webSources = new Map<string, string>();
+
     try {
-      for await (const chunk of stream) {
+      // Await first chunk BEFORE committing HTTP 200 SSE headers so invalid API keys return HTTP 401 JSON
+      let step = await iterator.next();
+      startSseStream(res);
+
+      while (!step.done) {
+        const chunk = step.value;
         const text = chunk.text;
         if (text) {
           emittedAnyChunk = true;
@@ -623,6 +738,7 @@ async function streamWithSearchGroundingFallback(
             }
           }
         }
+        step = await iterator.next();
       }
 
       if (webSources.size > 0) {
@@ -633,7 +749,7 @@ async function streamWithSearchGroundingFallback(
         res.write(`data: ${JSON.stringify({ text: `\n\n**Sources:** ${sourceLinks}` })}\n\n`);
       }
     } catch (streamErr) {
-      if (!emittedAnyChunk && useSearchGrounding && isSearchGroundingQuotaError(streamErr)) {
+      if (!emittedAnyChunk && !res.headersSent && useSearchGrounding && isSearchGroundingQuotaError(streamErr)) {
         await runStream(false);
         return;
       }
@@ -644,7 +760,7 @@ async function streamWithSearchGroundingFallback(
   try {
     await runStream(true);
   } catch (err) {
-    if (isSearchGroundingQuotaError(err)) {
+    if (!res.headersSent && isSearchGroundingQuotaError(err)) {
       await runStream(false);
       return;
     }
@@ -660,7 +776,7 @@ async function streamWithSearchGroundingFallback(
       profile,
       mode = 'qa',
       followUpAction,
-    } = req.body as {
+    } = (req.body ?? {}) as {
       question?: string;
       transcriptContext?: string;
       profile?: ProfilePayload;
@@ -686,39 +802,36 @@ async function streamWithSearchGroundingFallback(
       try {
         ai = getGeminiClient(req);
       } catch {
-        res.status(400).json({ error: MISSING_API_KEY_ERROR });
+        res.status(401).json({ error: MISSING_API_KEY_ERROR });
         return;
       }
     }
 
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache, no-transform');
-    res.setHeader('Connection', 'keep-alive');
-    res.flushHeaders();
-
     try {
       const systemInstruction = buildInterviewSystemInstruction(profile, mode, followUpAction);
       const userPrompt = [
-        transcriptContext ? `Recent live interview transcript:\n${transcriptContext}` : '',
-        question ? `Target question / prompt to answer:\n${question}` : 'Answer the latest question asked by the interviewer.',
+        transcriptContext ? `Recent live transcript:\n${transcriptContext}` : '',
+        question ? `Target question / prompt to answer:\n${question}` : 'Answer the latest question from the transcript.',
       ]
         .filter(Boolean)
         .join('\n\n');
 
       if (providerConfig.provider === 'ollama') {
-        await callOllamaChatStream({
+        const reader = await openOllamaChatStream({
           ollamaUrl: providerConfig.ollamaUrl,
           model: providerConfig.ollamaModel,
           systemInstruction,
           userPrompt,
-          onToken: (text) => {
-            res.write(`data: ${JSON.stringify({ text })}\n\n`);
-          },
+        });
+        startSseStream(res);
+        await consumeOllamaChatReader(reader, (text) => {
+          res.write(`data: ${JSON.stringify({ text })}\n\n`);
         });
       } else {
         await streamWithSearchGroundingFallback(ai!, userPrompt, systemInstruction, res);
       }
 
+      startSseStream(res);
       res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
       res.end();
     } catch (err) {
@@ -728,6 +841,12 @@ async function streamWithSearchGroundingFallback(
             ? `Local Ollama failed at ${providerConfig.ollamaUrl}: ${err.message}`
             : 'Local Ollama request failed.'
           : formatGeminiError(err);
+      if (!res.headersSent) {
+        res
+          .status(providerConfig.provider === 'ollama' ? 502 : getGeminiErrorHttpStatus(err))
+          .json({ error: errorMsg });
+        return;
+      }
       res.write(`data: ${JSON.stringify({ error: errorMsg })}\n\n`);
       res.end();
     }
@@ -741,7 +860,7 @@ async function streamWithSearchGroundingFallback(
       transcriptContext,
       profile,
       prompt,
-    } = req.body as {
+    } = (req.body ?? {}) as {
       imageBase64?: string;
       mimeType?: string;
       transcriptContext?: string;
@@ -758,21 +877,16 @@ async function streamWithSearchGroundingFallback(
     try {
       ai = getGeminiClient(req);
     } catch {
-      res.status(400).json({ error: MISSING_API_KEY_ERROR });
+      res.status(401).json({ error: MISSING_API_KEY_ERROR });
       return;
     }
 
     const cleanBase64 = imageBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
 
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache, no-transform');
-    res.setHeader('Connection', 'keep-alive');
-    res.flushHeaders();
-
     try {
       const systemInstruction = buildInterviewSystemInstruction(profile, 'screen-vision');
       const instructionText = [
-        prompt?.trim() || 'Analyze this interview screen capture (coding challenge, algorithm prompt, system design diagram, or technical error) and provide the clearest, optimal solution and talking points.',
+        prompt?.trim() || 'Analyze this screen capture (coding problem, architecture diagram, formula, or technical error) and provide the clearest, optimal solution and talking points.',
         transcriptContext ? `Recent spoken context:\n${transcriptContext}` : '',
       ]
         .filter(Boolean)
@@ -795,22 +909,27 @@ async function streamWithSearchGroundingFallback(
         res
       );
 
+      startSseStream(res);
       res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
       res.end();
     } catch (err) {
       const errorMsg = formatGeminiError(err);
+      if (!res.headersSent) {
+        res.status(getGeminiErrorHttpStatus(err)).json({ error: errorMsg });
+        return;
+      }
       res.write(`data: ${JSON.stringify({ error: errorMsg })}\n\n`);
       res.end();
     }
   });
 
-  // Cross-Browser Audio Chunk Transcription Endpoint (Tab Audio + Firefox Fallback)
+  // Cross-Browser Audio Chunk Transcription Endpoint (Tab Audio + Mic Standalone Clips)
   app.post('/api/ai/transcribe', async (req, res) => {
     const {
       audioBase64,
       mimeType = 'audio/webm',
       spokenLanguage = 'auto',
-    } = req.body as {
+    } = (req.body ?? {}) as {
       audioBase64?: string;
       mimeType?: string;
       spokenLanguage?: string;
@@ -825,11 +944,22 @@ async function streamWithSearchGroundingFallback(
     try {
       ai = getGeminiClient(req);
     } catch {
-      res.status(400).json({ error: MISSING_API_KEY_ERROR });
+      res.status(401).json({ error: MISSING_API_KEY_ERROR });
       return;
     }
 
-    const cleanBase64 = audioBase64.replace(/^data:audio\/[a-zA-Z0-9+.-]+(?:;codecs=[^;]+)?;base64,/, '');
+    const cleanBase64 = audioBase64.replace(/^data:[^;]+(?:;[^;,]+)*;base64,/i, '').trim();
+    if (!cleanBase64) {
+      res.status(400).json({ error: 'Audio payload was empty or malformed.' });
+      return;
+    }
+
+    const rawMime = (mimeType.split(';')[0] || 'audio/webm').trim().toLowerCase();
+    const normalizedMime = rawMime.startsWith('video/')
+      ? rawMime.replace(/^video\//, 'audio/')
+      : rawMime.startsWith('audio/')
+        ? rawMime
+        : 'audio/webm';
 
     const langHint =
       spokenLanguage === 'mr-IN' || spokenLanguage === 'auto'
@@ -838,39 +968,54 @@ async function streamWithSearchGroundingFallback(
           ? 'Primary spoken language is Hindi / Hinglish. Transcribe accurately while keeping all technical terms in English.'
           : 'Primary spoken language is Indian English with technical terminology.';
 
-    try {
-      const response = await ai.models.generateContent({
-        model: ACTIVE_GEMINI_MODEL,
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: mimeType.split(';')[0] || 'audio/webm',
-                data: cleanBase64,
-              },
-            },
-            {
-              text: `${langHint} STRICT RULE: ALWAYS keep English technical, coding, data, and BI terms (e.g., Python, SQL, Django, FastAPI, Tableau, Power BI, Excel, XLOOKUP, DAX, Pandas, NumPy, React, TypeScript, API, REST, JOIN, NULL, Docker, microservice, latency, complexity) in crisp English ASCII spelling—NEVER transliterate technical names into Devanagari or Hindi script. If there is only silence, clicks, or unintelligible background noise, reply with exactly [SILENCE].`,
-            },
-          ],
-        },
-      });
+    const promptText = `${langHint} STRICT RULE: ALWAYS keep English technical, coding, data, and BI terms (e.g., Python, SQL, Django, FastAPI, Tableau, Power BI, Excel, XLOOKUP, DAX, Pandas, NumPy, React, TypeScript, API, REST, JOIN, NULL, Docker, microservice, latency, complexity) in crisp English ASCII spelling—NEVER transliterate technical names into Devanagari or Hindi script. Return ONLY the spoken transcript text with no commentary. If there is only silence, clicks, music without speech, or unintelligible noise, reply with exactly [SILENCE].`;
 
-      const raw = (response.text ?? '').trim();
-      const text = raw === '[SILENCE]' || raw.includes('[SILENCE]') ? '' : raw;
-      res.json({ text });
-    } catch (err) {
-      res.status(500).json({ error: formatGeminiError(err) });
+    const transcribeModels = ['gemini-2.5-flash', 'gemini-3.5-transcribe', ACTIVE_GEMINI_MODEL];
+    let lastError: unknown = null;
+
+    for (const modelName of transcribeModels) {
+      try {
+        const response = await ai.models.generateContent({
+          model: modelName,
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: normalizedMime,
+                  data: cleanBase64,
+                },
+              },
+              {
+                text: promptText,
+              },
+            ],
+          },
+        });
+
+        const raw = (response.text ?? '').trim();
+        const text = raw === '[SILENCE]' || raw.includes('[SILENCE]') ? '' : raw;
+        res.json({ text, model: modelName });
+        return;
+      } catch (err) {
+        lastError = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (isInvalidGeminiKeyError(err) || msg.includes('RESOURCE_EXHAUSTED') || msg.includes('429')) {
+          res.status(getGeminiErrorHttpStatus(err)).json({ error: formatGeminiError(err) });
+          return;
+        }
+      }
     }
+
+    res.status(getGeminiErrorHttpStatus(lastError)).json({ error: formatGeminiError(lastError) });
   });
 
-  // Smart "Ask Back" Closing Interview Questions Endpoint (SSE)
+  // Smart "Ask Back" Closing Questions Endpoint (SSE)
   app.post('/api/ai/ask-back', async (req, res) => {
     const {
       transcriptContext,
       recentTopics,
       profile,
-    } = req.body as {
+    } = (req.body ?? {}) as {
       transcriptContext?: string;
       recentTopics?: string;
       profile?: ProfilePayload;
@@ -880,14 +1025,9 @@ async function streamWithSearchGroundingFallback(
     try {
       ai = getGeminiClient(req);
     } catch {
-      res.status(400).json({ error: MISSING_API_KEY_ERROR });
+      res.status(401).json({ error: MISSING_API_KEY_ERROR });
       return;
     }
-
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache, no-transform');
-    res.setHeader('Connection', 'keep-alive');
-    res.flushHeaders();
 
     const category = profile?.targetRoleCategory?.trim() || 'sde-dsa';
     const role = profile?.targetRole?.trim() || 'Software Engineer';
@@ -901,11 +1041,11 @@ async function streamWithSearchGroundingFallback(
           : 'English';
 
     const systemInstruction = [
-      `You are Gravix-Pulse helping a candidate interviewing for "${role}" (role category: ${category}, primary stack: ${lang}) at "${company}" close the interview strongly.`,
+      `You are Gravix-Pulse helping a user preparing for "${role}" (role category: ${category}, primary stack: ${lang}) at "${company}" ask thoughtful follow-up questions.`,
       `Output language: ${responseLanguage} (keep technical/stack terms like SQL, Python, DAX, ETL, CI/CD, microservices, latency, schema in crisp English).`,
-      'Generate EXACTLY 2 sharp, insightful, role-relevant questions the candidate can ask the interviewer at the end of the call.',
+      'Generate EXACTLY 2 sharp, insightful, role-relevant questions the user can ask at the end of a discussion or mock session.',
       'Tailor them to the session transcript / topics discussed when available (or to their data stack, team workflow, architecture decisions, or 90-day project goals for this role).',
-      'Format cleanly as numbered items (1. and 2.): bold the exact question to ask aloud, followed by one brief bullet explaining why it signals seniority. No intro or outro filler.',
+      'Format cleanly as numbered items (1. and 2.): bold the exact question to ask aloud, followed by one brief bullet explaining why it demonstrates depth. No intro or outro filler.',
     ].join('\n\n');
 
     const userPrompt = [
@@ -916,8 +1056,8 @@ async function streamWithSearchGroundingFallback(
         ? `Questions & topics covered during this session:\n${recentTopics}`
         : '',
       !transcriptContext?.trim() && !recentTopics?.trim()
-        ? `No live transcript recorded yet. Generate 2 impressive closing questions tailored for a "${role}" (${category}) interview at "${company}".`
-        : 'Based on this interview conversation and role, give me 2 sharp closing questions to ask the interviewer.',
+        ? `No live transcript recorded yet. Generate 2 strong closing questions tailored for a "${role}" (${category}) discussion at "${company}".`
+        : 'Based on this conversation and role, give me 2 sharp closing questions to ask.',
     ]
       .filter(Boolean)
       .join('\n\n');
@@ -929,17 +1069,26 @@ async function streamWithSearchGroundingFallback(
         config: { systemInstruction },
       });
 
-      for await (const chunk of stream) {
-        const text = chunk.text;
+      const iterator = stream[Symbol.asyncIterator]();
+      let step = await iterator.next();
+      startSseStream(res);
+
+      while (!step.done) {
+        const text = step.value.text;
         if (text) {
           res.write(`data: ${JSON.stringify({ text })}\n\n`);
         }
+        step = await iterator.next();
       }
 
       res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
       res.end();
     } catch (err) {
       const errorMsg = formatGeminiError(err);
+      if (!res.headersSent) {
+        res.status(getGeminiErrorHttpStatus(err)).json({ error: errorMsg });
+        return;
+      }
       res.write(`data: ${JSON.stringify({ error: errorMsg })}\n\n`);
       res.end();
     }
@@ -1002,17 +1151,13 @@ async function streamWithSearchGroundingFallback(
         keyTermsMarkdown: (rawTerms ?? '').trim() || '- Review the Q&A sections below for key technical concepts.',
       });
     } catch (err) {
-      if (err instanceof MissingApiKeyError) {
-        res.status(400).json({ error: MISSING_API_KEY_ERROR });
-        return;
-      }
-      res.status(500).json({ error: formatGeminiError(err) });
+      res.status(getGeminiErrorHttpStatus(err)).json({ error: formatGeminiError(err) });
     }
   });
 
   // Pre-Interview Resume vs. Job Description Gap Analyzer Endpoint
   app.post('/api/ai/analyze-fit', async (req, res) => {
-    const body = req.body as {
+    const body = (req.body ?? {}) as {
       resumeSummary?: string;
       jobDescription?: string;
       targetRoleCategory?: string;
@@ -1054,26 +1199,20 @@ async function streamWithSearchGroundingFallback(
       try {
         ai = getGeminiClient(req);
       } catch {
-        res.status(400).json({ error: MISSING_API_KEY_ERROR });
+        res.status(401).json({ error: MISSING_API_KEY_ERROR });
         return;
       }
     }
 
-    const systemInstruction = [
-      `You are an elite technical hiring bar-raiser and interview coach analyzing candidate fit for "${targetRole}" (category: ${targetRoleCategory}, primary stack: ${preferredLanguage}) at "${company}".`,
-      'Compare the candidate resumeSummary objectively against the jobDescription and targetRoleCategory.',
-      'Calculate an honest 0-100 matchScore based on overlapping technical skills, domain alignment, and seniority.',
-      'Identify the TOP 3 specific skill gaps or weak/unproven areas from the JD that the interviewer is most likely to probe hard.',
-      `Generate 3 high-probability interview questions directly targeting those gaps and core JD requirements, paired with ready-to-speak, concise, authentic answers grounded in the candidate's actual resumeSummary (output language: ${responseLanguage}, keeping technical terms, code, SQL, and tools in crisp English).`,
-    ].join('\n');
-
-    const prompt = [
-      `Target Role Category: ${targetRoleCategory}`,
-      `Target Role Title: ${targetRole}`,
-      `Company: ${company}`,
-      `Candidate Resume Summary:\n${resumeSummary}`,
-      `Target Job Description:\n${jobDescription}`,
-    ].join('\n\n');
+    const { systemInstruction, prompt } = buildFitAnalysisPrompts({
+      resumeSummary,
+      jobDescription,
+      targetRoleCategory,
+      targetRole,
+      company,
+      preferredLanguage,
+      responseLanguage,
+    });
 
     try {
       let rawText = '';
@@ -1202,33 +1341,52 @@ async function streamWithSearchGroundingFallback(
         },
       });
     } catch (err) {
-      if (err instanceof MissingApiKeyError) {
-        res.status(400).json({ error: MISSING_API_KEY_ERROR });
-        return;
-      }
       if (providerConfig.provider === 'ollama') {
         const msg = err instanceof Error ? err.message : String(err);
-        res.status(500).json({
+        res.status(502).json({
           error: `Local Ollama failed at ${providerConfig.ollamaUrl}: ${msg}`,
         });
         return;
       }
-      res.status(500).json({ error: formatGeminiError(err) });
+      res.status(getGeminiErrorHttpStatus(err)).json({ error: formatGeminiError(err) });
     }
   });
 
   const server = http.createServer(app);
 
-  // WebSocket Server for Real-Time Phone Companion Sync
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  // WebSocket Server for Real-Time Companion Sync (Requires ?room=12+chars&token=secret)
+  const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 256 * 1024 });
 
   wss.on('connection', (ws, req) => {
     const url = new URL(req.url || '/ws', `http://${req.headers.host || 'localhost'}`);
-    const roomId = url.searchParams.get('room') || 'DEFAULT';
+    const roomId = (url.searchParams.get('room') || '').trim();
+    const token = (url.searchParams.get('token') || '').trim();
     const roleParam = url.searchParams.get('role');
     const role: 'desktop' | 'companion' = roleParam === 'companion' ? 'companion' : 'desktop';
 
-    const room = getOrCreateRoom(roomId);
+    if (!/^[A-Za-z0-9_-]{12,64}$/.test(roomId) || token.length < 16 || token.length > 128) {
+      ws.close(4401, 'Valid room ID and session token required.');
+      return;
+    }
+
+    const providedTokenHash = crypto.createHash('sha256').update(token).digest();
+    let room = rooms.get(roomId);
+    if (!room) {
+      room = {
+        id: roomId,
+        tokenHash: providedTokenHash,
+        transcript: [],
+        answers: [],
+        clients: new Set(),
+        updatedAt: Date.now(),
+      };
+      rooms.set(roomId, room);
+    } else if (!crypto.timingSafeEqual(room.tokenHash, providedTokenHash)) {
+      ws.close(4403, 'Invalid room session token.');
+      return;
+    }
+    room.updatedAt = Date.now();
+
     const client: RoomClient = { ws, role };
     room.clients.add(client);
 

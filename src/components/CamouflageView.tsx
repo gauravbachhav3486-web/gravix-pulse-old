@@ -16,20 +16,20 @@ export function CamouflageView({ onRestore }: CamouflageViewProps) {
         <div className="flex items-center justify-between border-b border-slate-800 pb-4">
           <div className="space-y-1">
             <h1 className="text-xl font-semibold text-slate-100">
-              Array.prototype.reduce() — JavaScript Quick Reference
+              Focus Notes — JavaScript Quick Reference
             </h1>
             <p className="text-xs text-slate-400">
-              Standard built-in objects · Array · MDN Notes
+              Distraction-free coding scratchpad &amp; study notes
             </p>
           </div>
           <button
             type="button"
             onClick={onRestore}
-            title="Restore session (Ctrl+Shift+H)"
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs text-slate-500 hover:text-slate-300 border border-slate-800 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            title="Restore live copilot HUD (Ctrl+Shift+H)"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs text-slate-400 hover:text-slate-200 border border-slate-800 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
             <Eye className="w-3.5 h-3.5" />
-            <span>Resume</span>
+            <span>Back to Copilot</span>
           </button>
         </div>
 

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Download, ExternalLink, EyeOff, X } from 'lucide-react';
+import { createPortal } from 'react-dom';
+import { Download, ExternalLink, EyeOff, PictureInPicture2, X } from 'lucide-react';
 import { CamouflageView } from './components/CamouflageView';
 import { CompanionMobileView } from './components/CompanionMobileView';
 import { ContextSetupView } from './components/ContextSetupView';
@@ -12,15 +13,19 @@ import { StealthHudWorkspace } from './components/StealthHudWorkspace';
 import type {
   AnswerCard,
   CopilotProfile,
+  RatingRoleTag,
+  RatingsSummary,
   RoomPresence,
   SettingsSection,
   StealthConfig,
   TranscriptEntry,
 } from './types/copilot';
+import { DEFAULT_RATINGS_SUMMARY, fetchRatings } from './utils/ratingsApi';
 import { exportSessionNotesMarkdown } from './utils/aiStream';
 import {
   clearHudPosition,
   generateRoomCode,
+  generateRoomToken,
   type HudPosition,
   loadAnswerHistory,
   loadHudPosition,
@@ -41,20 +46,21 @@ const SETTINGS_TABS: Array<{ id: SettingsSection; label: string }> = [
   { id: 'history', label: 'Session History' },
   { id: 'sync', label: 'Phone Sync' },
   { id: 'diagnostics', label: 'Diagnostics & Accuracy' },
-  { id: 'stealth', label: 'Stealth Guide' },
+  { id: 'stealth', label: 'Overlay & Privacy' },
 ];
 
 export default function App() {
   const searchParams = new URLSearchParams(window.location.search);
   const companionRoom = searchParams.get('companion');
   const hudPopupRoom = searchParams.get('hud') === '1' ? searchParams.get('room') : null;
+  const urlRoomToken = searchParams.get('token') || '';
 
   if (companionRoom) {
-    return <CompanionMobileView roomCode={companionRoom} mode="phone" />;
+    return <CompanionMobileView roomCode={companionRoom} roomToken={urlRoomToken} mode="phone" />;
   }
 
   if (hudPopupRoom) {
-    return <CompanionMobileView roomCode={hudPopupRoom} mode="mini-hud" />;
+    return <CompanionMobileView roomCode={hudPopupRoom} roomToken={urlRoomToken} mode="mini-hud" />;
   }
 
   return <DesktopApp />;
@@ -80,11 +86,26 @@ function DesktopApp() {
   const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
   const [answers, setAnswers] = useState<AnswerCard[]>(() => loadAnswerHistory());
   const [pendingPastedImage, setPendingPastedImage] = useState<string | null>(null);
+  const [ratingsSummary, setRatingsSummary] = useState<RatingsSummary>(DEFAULT_RATINGS_SUMMARY);
   const [presence, setPresence] = useState<RoomPresence>({
     desktopCount: 1,
     companionCount: 0,
     connected: false,
   });
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchRatings()
+      .then((data) => {
+        if (!cancelled) setRatingsSummary(data);
+      })
+      .catch(() => {
+        // Keep seeded fallback summary if offline/unreachable
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const wsRef = useRef<WebSocket | null>(null);
   const lastEscTimeRef = useRef<number>(0);
@@ -97,10 +118,10 @@ function DesktopApp() {
     []
   );
 
-  // Sync document title when toggling Panic Camouflage
+  // Sync document title when toggling Focus Notes
   useEffect(() => {
     document.title = isCamouflaged
-      ? 'Array.prototype.reduce() - JavaScript | MDN'
+      ? 'Focus Notes — Gravix-Pulse'
       : 'Gravix-Pulse — Real-Time AI Copilot';
   }, [isCamouflaged]);
 
@@ -198,7 +219,7 @@ function DesktopApp() {
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const wsUrl = `${protocol}//${window.location.host}/ws?room=${encodeURIComponent(
         stealthConfig.sessionRoomCode
-      )}&role=desktop`;
+      )}&token=${encodeURIComponent(stealthConfig.sessionRoomToken)}&role=desktop`;
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
 
@@ -229,8 +250,19 @@ function DesktopApp() {
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         setPresence((prev) => ({ ...prev, connected: false }));
+        if (ev.code === 4401 || ev.code === 4403) {
+          // Rotate room credentials cleanly if a collision or stale token occurred
+          const nextRoom = generateRoomCode();
+          const nextToken = generateRoomToken();
+          setStealthConfig((prev) => {
+            const next = { ...prev, sessionRoomCode: nextRoom, sessionRoomToken: nextToken };
+            saveStealthConfig(next);
+            return next;
+          });
+          return;
+        }
         if (!unmounted) {
           reconnectTimer = window.setTimeout(connect, 2200);
         }
@@ -244,7 +276,7 @@ function DesktopApp() {
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       wsRef.current?.close();
     };
-  }, [stealthConfig.sessionRoomCode]);
+  }, [stealthConfig.sessionRoomCode, stealthConfig.sessionRoomToken]);
 
   const sendWs = useCallback((payload: unknown) => {
     if (wsRef.current?.readyState === WebSocket.OPEN) {
@@ -266,7 +298,10 @@ function DesktopApp() {
   };
 
   const handleRegenerateRoom = () => {
-    handleUpdateStealth({ sessionRoomCode: generateRoomCode() });
+    handleUpdateStealth({
+      sessionRoomCode: generateRoomCode(),
+      sessionRoomToken: generateRoomToken(),
+    });
   };
 
   const handleDismissHelp = useCallback(() => {
@@ -342,6 +377,135 @@ function DesktopApp() {
   const [floatingHudOpen, setFloatingHudOpen] = useState(false);
   const [hudUrlCopied, setHudUrlCopied] = useState(false);
   const [exportingNotes, setExportingNotes] = useState(false);
+  const [pipMountNode, setPipMountNode] = useState<HTMLElement | null>(null);
+  const pipWindowRef = useRef<Window | null>(null);
+  const popupWindowRef = useRef<Window | null>(null);
+
+  const closePipOverlay = useCallback(() => {
+    try {
+      pipWindowRef.current?.close();
+    } catch {
+      // Ignore close error
+    }
+    pipWindowRef.current = null;
+    setPipMountNode(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      try {
+        pipWindowRef.current?.close();
+      } catch {
+        // Ignore cleanup error
+      }
+    };
+  }, []);
+
+  const openPopOutOverlay = useCallback(
+    async (options?: {
+      allowToggleClose?: boolean;
+      useInAppDrawerFallback?: boolean;
+    }): Promise<{ opened: boolean; mode: 'pip' | 'popup' | 'closed' | 'blocked' }> => {
+      const { allowToggleClose = false, useInAppDrawerFallback = false } = options ?? {};
+
+      if (pipWindowRef.current && !pipWindowRef.current.closed && pipMountNode) {
+        if (allowToggleClose) {
+          closePipOverlay();
+          return { opened: false, mode: 'closed' };
+        }
+        try {
+          pipWindowRef.current.focus();
+        } catch {
+          // Ignore focus restriction
+        }
+        return { opened: true, mode: 'pip' };
+      }
+
+      const hudUrl = `${window.location.origin}/?hud=1&room=${encodeURIComponent(
+        stealthConfig.sessionRoomCode
+      )}&token=${encodeURIComponent(stealthConfig.sessionRoomToken)}`;
+
+      const docPip = (window as unknown as { documentPictureInPicture?: DocumentPipApi })
+        .documentPictureInPicture;
+
+      if (docPip) {
+        try {
+          const pipWindow = await docPip.requestWindow({ width: 680, height: 320 });
+
+          // Copy stylesheets & theme setup so Tailwind / frosted HUD styles render identically
+          pipWindow.document.title = 'Gravix-Pulse — Live Overlay';
+          pipWindow.document.documentElement.className = document.documentElement.className;
+
+          Array.from(document.head.querySelectorAll('style, link[rel="stylesheet"]')).forEach(
+            (node) => {
+              pipWindow.document.head.appendChild(node.cloneNode(true));
+            }
+          );
+
+          pipWindow.document.body.style.margin = '0';
+          pipWindow.document.body.style.padding = '0';
+          pipWindow.document.body.style.background = '#07090D';
+          pipWindow.document.body.style.color = '#e2e8f0';
+          pipWindow.document.body.style.overflowX = 'hidden';
+
+          try {
+            const left = Math.max(0, Math.round((window.screen.availWidth - 680) / 2));
+            pipWindow.moveTo(left, 16);
+          } catch {
+            // Browser may lock PiP initial coordinates
+          }
+
+          const mountEl = pipWindow.document.createElement('div');
+          mountEl.id = 'gravix-pip-root';
+          mountEl.style.width = '100%';
+          mountEl.style.minHeight = '100vh';
+          pipWindow.document.body.appendChild(mountEl);
+
+          pipWindowRef.current = pipWindow;
+          setPipMountNode(mountEl);
+
+          pipWindow.addEventListener(
+            'pagehide',
+            () => {
+              pipWindowRef.current = null;
+              setPipMountNode(null);
+            },
+            { once: true }
+          );
+
+          return { opened: true, mode: 'pip' };
+        } catch {
+          // Fall through to window.open popup fallback
+        }
+      }
+
+      try {
+        const left = Math.max(0, Math.round((window.screen.availWidth - 680) / 2));
+        const popup = window.open(
+          hudUrl,
+          'gravix_pulse_overlay',
+          `popup=yes,width=680,height=320,left=${left},top=16,resizable=yes,scrollbars=yes`
+        );
+        if (popup) {
+          popupWindowRef.current = popup;
+          try {
+            popup.focus();
+          } catch {
+            // Ignore focus error
+          }
+          return { opened: true, mode: 'popup' };
+        }
+      } catch {
+        // Popup blocked or disallowed
+      }
+
+      if (useInAppDrawerFallback) {
+        setFloatingHudOpen((prev) => !prev);
+      }
+      return { opened: false, mode: 'blocked' };
+    },
+    [closePipOverlay, pipMountNode, stealthConfig.sessionRoomCode, stealthConfig.sessionRoomToken]
+  );
 
   const handleExportSessionNotes = async () => {
     if (exportingNotes) return;
@@ -354,37 +518,13 @@ function DesktopApp() {
   };
 
   const handleDetachHud = async () => {
-    const hudUrl = `${window.location.origin}/?hud=1&room=${encodeURIComponent(
-      stealthConfig.sessionRoomCode
-    )}`;
-
-    const docPip = (window as unknown as { documentPictureInPicture?: DocumentPipApi })
-      .documentPictureInPicture;
-
-    if (docPip) {
-      try {
-        const pipWindow = await docPip.requestWindow({ width: 440, height: 640 });
-        pipWindow.document.body.style.margin = '0';
-        pipWindow.document.body.style.background = '#0A0D12';
-        const iframe = pipWindow.document.createElement('iframe');
-        iframe.src = hudUrl;
-        iframe.style.width = '100vw';
-        iframe.style.height = '100vh';
-        iframe.style.border = 'none';
-        pipWindow.document.body.appendChild(iframe);
-        return;
-      } catch {
-        // Fallback to floating mini-HUD overlay
-      }
-    }
-
-    setFloatingHudOpen((prev) => !prev);
+    await openPopOutOverlay({ allowToggleClose: true, useInAppDrawerFallback: true });
   };
 
   const handleCopyMiniHudUrl = async () => {
     const hudUrl = `${window.location.origin}/?hud=1&room=${encodeURIComponent(
       stealthConfig.sessionRoomCode
-    )}`;
+    )}&token=${encodeURIComponent(stealthConfig.sessionRoomToken)}`;
     try {
       await navigator.clipboard.writeText(hudUrl);
       setHudUrlCopied(true);
@@ -408,32 +548,94 @@ function DesktopApp() {
       }}
       className={`min-h-screen w-full ${isElectron ? 'bg-transparent' : 'bg-[#07090D]'}`}
     >
-      {/* Top-Center Pinned & Draggable Floating Command Bar */}
-      <StealthHudWorkspace
-        profile={profile}
-        stealthConfig={stealthConfig}
-        presence={presence}
-        transcript={transcript}
-        answers={answers}
-        pendingPastedImage={pendingPastedImage}
-        settingsOpen={settingsOpen}
-        helpOpen={helpOpen}
-        onToggleSettings={() => setSettingsOpen((prev) => !prev)}
-        onCloseSettings={() => setSettingsOpen(false)}
-        onToggleHelp={() => setHelpOpen((prev) => !prev)}
-        onCloseHelp={() => setHelpOpen(false)}
-        onUpdateProfile={handleUpdateProfile}
-        onClearPendingPastedImage={() => setPendingPastedImage(null)}
-        onUpdateStealth={handleUpdateStealth}
-        onAddTranscript={handleAddTranscript}
-        onClearTranscript={handleClearTranscript}
-        onStartAnswer={handleStartAnswer}
-        onAppendAnswerChunk={handleAppendAnswerChunk}
-        onCompleteAnswer={handleCompleteAnswer}
-        hudPos={hudPos}
-        onChangeHudPos={handleChangeHudPos}
-        registerCommandHandler={registerCommandHandler}
-      />
+      {isElectron ? (
+        <h1 className="sr-only">
+          Gravix-Pulse — Real-Time AI Meeting, Coding &amp; Mock-Interview Practice Copilot
+        </h1>
+      ) : (
+        <main className="min-h-screen flex flex-col items-center justify-center px-6 pt-28 pb-12 text-center pointer-events-none select-none">
+          <div className="max-w-2xl space-y-3">
+            <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-slate-100">
+              Gravix-Pulse — Real-Time AI Meeting, Coding &amp; Mock-Interview Practice Copilot
+            </h1>
+            <p className="text-sm text-slate-400 leading-relaxed">
+              Webcam-aligned teleprompter, multilingual speech transcription, screen-snapshot analysis, local Ollama or Gemini streaming, and second-screen companion sync.
+            </p>
+          </div>
+        </main>
+      )}
+      {/* Top-Center Pinned & Draggable Floating Command Bar (or Portaled into Always-On-Top Document PiP) */}
+      {(() => {
+        const hudElement = (
+          <StealthHudWorkspace
+            profile={profile}
+            stealthConfig={stealthConfig}
+            presence={presence}
+            transcript={transcript}
+            answers={answers}
+            pendingPastedImage={pendingPastedImage}
+            settingsOpen={settingsOpen}
+            helpOpen={helpOpen}
+            onToggleSettings={() => {
+              if (pipMountNode) closePipOverlay();
+              setSettingsOpen((prev) => !prev);
+            }}
+            onCloseSettings={() => setSettingsOpen(false)}
+            onToggleHelp={() => {
+              if (pipMountNode) closePipOverlay();
+              setHelpOpen((prev) => !prev);
+            }}
+            onCloseHelp={() => setHelpOpen(false)}
+            onUpdateProfile={handleUpdateProfile}
+            onClearPendingPastedImage={() => setPendingPastedImage(null)}
+            onUpdateStealth={handleUpdateStealth}
+            onAddTranscript={handleAddTranscript}
+            onClearTranscript={handleClearTranscript}
+            onStartAnswer={handleStartAnswer}
+            onAppendAnswerChunk={handleAppendAnswerChunk}
+            onCompleteAnswer={handleCompleteAnswer}
+            hudPos={hudPos}
+            onChangeHudPos={handleChangeHudPos}
+            registerCommandHandler={registerCommandHandler}
+            ratingsSummary={ratingsSummary}
+            onUpdateRatingsSummary={setRatingsSummary}
+            isPoppedOut={Boolean(pipMountNode)}
+            pipWindow={pipWindowRef.current}
+            onTogglePopOut={() => openPopOutOverlay({ allowToggleClose: true })}
+            onAutoOpenPopOut={() => openPopOutOverlay({ allowToggleClose: false })}
+          />
+        );
+
+        if (pipMountNode) {
+          return (
+            <>
+              {createPortal(hudElement, pipMountNode)}
+              <div className="fixed top-4 left-1/2 -translate-x-1/2 z-[9999] w-[92vw] max-w-[560px] rounded-2xl border border-indigo-400/35 bg-[#0c1018]/95 px-4 py-3 shadow-2xl flex items-center justify-between gap-3">
+                <div className="min-w-0 flex items-center gap-2.5">
+                  <PictureInPicture2 className="w-4 h-4 text-indigo-300 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-white truncate">
+                      Gravix-Pulse is floating in Always-On-Top Overlay
+                    </div>
+                    <div className="text-[11px] text-slate-400 truncate">
+                      Keep this tab open so live audio capture continues in the background.
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={closePipOverlay}
+                  className="px-3 py-1.5 text-xs font-medium text-white bg-indigo-600 hover:bg-indigo-500 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Dock Here
+                </button>
+              </div>
+            </>
+          );
+        }
+
+        return hudElement;
+      })()}
 
       {/* Settings & Diagnostics Drawer (Anchored cleanly below the floating HUD bar) */}
       {settingsOpen && (
@@ -446,8 +648,8 @@ function DesktopApp() {
               ? '54px'
               : `${Math.min(
                   Math.max(
-                    window.innerWidth < 640 ? 94 : 56,
-                    (hudPos?.y ?? 4) + (window.innerWidth < 640 ? 92 : 54)
+                    window.innerWidth < 768 ? 94 : 56,
+                    (hudPos?.y ?? 4) + (window.innerWidth < 768 ? 92 : 54)
                   ),
                   Math.max(94, window.innerHeight - 320)
                 )}px`,
@@ -534,11 +736,11 @@ function DesktopApp() {
               <button
                 type="button"
                 onClick={() => setIsCamouflaged(true)}
-                title="Switch tab to neutral MDN reference (Ctrl+Shift+H)"
+                title="Switch tab to Focus Notes view (Ctrl+Shift+H)"
                 className="inline-flex items-center gap-1 px-2 py-1 text-[11px] text-slate-300 hover:text-white border border-white/10 rounded-md cursor-pointer whitespace-nowrap"
               >
                 <EyeOff className="w-3 h-3" />
-                <span>Camouflage</span>
+                <span>Focus Notes</span>
               </button>
 
               <button
@@ -578,6 +780,7 @@ function DesktopApp() {
             {settingsSection === 'sync' && (
               <PhoneSyncView
                 roomCode={stealthConfig.sessionRoomCode}
+                roomToken={stealthConfig.sessionRoomToken}
                 presence={presence}
                 onRegenerateRoom={handleRegenerateRoom}
               />
@@ -601,14 +804,24 @@ function DesktopApp() {
               ? 54
               : Math.min(
                   Math.max(
-                    window.innerWidth < 640 ? 94 : 56,
-                    (hudPos?.y ?? 4) + (window.innerWidth < 640 ? 92 : 54)
+                    window.innerWidth < 768 ? 94 : 56,
+                    (hudPos?.y ?? 4) + (window.innerWidth < 768 ? 92 : 54)
                   ),
                   Math.max(94, window.innerHeight - 320)
                 )
           }
           onDismiss={handleDismissHelp}
           onOpenSettings={handleOpenSettingsFromHelp}
+          ratingsSummary={ratingsSummary}
+          defaultRoleTag={
+            (profile.targetRoleCategory === 'data-analyst' ||
+            profile.targetRoleCategory === 'data-scientist'
+              ? 'Data Analyst'
+              : profile.targetRoleCategory === 'python-fullstack'
+                ? 'Full-Stack'
+                : 'SDE') as RatingRoleTag
+          }
+          onUpdateRatingsSummary={setRatingsSummary}
         />
       )}
 
@@ -635,7 +848,11 @@ function DesktopApp() {
             </div>
           </div>
           <div className="flex-1 overflow-y-auto">
-            <CompanionMobileView roomCode={stealthConfig.sessionRoomCode} mode="mini-hud" />
+            <CompanionMobileView
+              roomCode={stealthConfig.sessionRoomCode}
+              roomToken={stealthConfig.sessionRoomToken}
+              mode="mini-hud"
+            />
           </div>
         </aside>
       )}

@@ -5,19 +5,58 @@ import type {
   FollowUpAction,
   TranscriptEntry,
 } from '../types/copilot';
+import { buildFitAnalysisPrompts, buildInterviewSystemInstruction } from './promptBuilder';
 import { loadCustomApiKey, loadProfile } from './storage';
+
+const DEFAULT_OLLAMA_URL = 'http://localhost:11434';
+const DEFAULT_OLLAMA_MODEL = 'qwen2.5-coder:7b';
+
+function parseSafeClientOllamaUrl(rawUrl?: string): string {
+  const candidate = (rawUrl ?? '').trim() || DEFAULT_OLLAMA_URL;
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error(
+      'Invalid Ollama Base URL. Only http://localhost:11434 or http://127.0.0.1:11434 is allowed.'
+    );
+  }
+  if (
+    parsed.username ||
+    parsed.password ||
+    parsed.search ||
+    parsed.hash ||
+    (parsed.pathname !== '/' && parsed.pathname !== '')
+  ) {
+    throw new Error(
+      'Invalid Ollama Base URL. Only http://localhost:11434 or http://127.0.0.1:11434 is allowed.'
+    );
+  }
+  const origin = parsed.origin.toLowerCase();
+  if (origin !== 'http://localhost:11434' && origin !== 'http://127.0.0.1:11434') {
+    throw new Error(
+      'Disallowed Ollama host. Only http://localhost:11434 or http://127.0.0.1:11434 is allowed.'
+    );
+  }
+  return origin;
+}
+
+function isAbortException(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  if (err instanceof DOMException && err.name === 'AbortError') return true;
+  if (err instanceof Error && err.name === 'AbortError') return true;
+  return false;
+}
 
 function buildApiHeaders(profileOverride?: Partial<CopilotProfile>): Record<string, string> {
   const saved = loadProfile();
   const aiProvider = profileOverride?.aiProvider ?? saved.aiProvider ?? 'gemini';
-  const ollamaUrl = (profileOverride?.ollamaBaseUrl ?? saved.ollamaBaseUrl ?? 'http://localhost:11434').trim();
-  const ollamaModel = (profileOverride?.ollamaModel ?? saved.ollamaModel ?? 'qwen2.5-coder:7b').trim();
+  const ollamaModel = (profileOverride?.ollamaModel ?? saved.ollamaModel ?? DEFAULT_OLLAMA_MODEL).trim();
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     'x-ai-provider': aiProvider === 'ollama' ? 'ollama' : 'gemini',
-    'x-ollama-url': ollamaUrl || 'http://localhost:11434',
-    'x-ollama-model': ollamaModel || 'qwen2.5-coder:7b',
+    'x-ollama-model': ollamaModel || DEFAULT_OLLAMA_MODEL,
   };
   const customKey = loadCustomApiKey().trim();
   if (customKey) {
@@ -26,13 +65,18 @@ function buildApiHeaders(profileOverride?: Partial<CopilotProfile>): Record<stri
   return headers;
 }
 
-interface StreamCallbacks {
+export interface StreamCallbacks {
   onChunk: (text: string) => void;
   onDone: () => void;
   onError: (message: string) => void;
+  onCancel?: () => void;
 }
 
-async function consumeSseStream(response: Response, callbacks: StreamCallbacks): Promise<void> {
+async function consumeSseStream(
+  response: Response,
+  callbacks: StreamCallbacks,
+  signal?: AbortSignal
+): Promise<void> {
   if (!response.ok || !response.body) {
     let errText = `Request failed (${response.status})`;
     try {
@@ -88,7 +132,99 @@ async function consumeSseStream(response: Response, callbacks: StreamCallbacks):
     }
     callbacks.onDone();
   } catch (err) {
+    if (isAbortException(err, signal)) {
+      callbacks.onCancel?.();
+      return;
+    }
     callbacks.onError(err instanceof Error ? err.message : 'Stream interrupted');
+  }
+}
+
+async function consumeDirectOllamaStream(
+  response: Response,
+  ollamaUrl: string,
+  model: string,
+  callbacks: StreamCallbacks,
+  signal?: AbortSignal
+): Promise<void> {
+  if (!response.ok || !response.body) {
+    let detail = '';
+    try {
+      detail = (await response.text()).slice(0, 220);
+    } catch {
+      // ignore
+    }
+    callbacks.onError(
+      `Local Ollama error (${response.status}) at ${ollamaUrl} for model "${model}".${
+        detail ? ` ${detail}` : ' Check that Ollama is running and the model is pulled.'
+      }`
+    );
+    return;
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() ?? '';
+
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        let parsed: { message?: { content?: string }; response?: string; error?: string };
+        try {
+          parsed = JSON.parse(trimmed) as {
+            message?: { content?: string };
+            response?: string;
+            error?: string;
+          };
+        } catch {
+          continue;
+        }
+        if (parsed.error) {
+          callbacks.onError(`Ollama error: ${parsed.error}`);
+          return;
+        }
+        const token = parsed.message?.content ?? parsed.response ?? '';
+        if (token) {
+          callbacks.onChunk(token);
+        }
+      }
+    }
+
+    if (buffer.trim()) {
+      try {
+        const parsed = JSON.parse(buffer.trim()) as {
+          message?: { content?: string };
+          response?: string;
+          error?: string;
+        };
+        if (parsed.error) {
+          callbacks.onError(`Ollama error: ${parsed.error}`);
+          return;
+        }
+        const token = parsed.message?.content ?? parsed.response ?? '';
+        if (token) {
+          callbacks.onChunk(token);
+        }
+      } catch {
+        // Ignore incomplete trailing fragment
+      }
+    }
+
+    callbacks.onDone();
+  } catch (err) {
+    if (isAbortException(err, signal)) {
+      callbacks.onCancel?.();
+      return;
+    }
+    callbacks.onError(err instanceof Error ? err.message : 'Local Ollama stream interrupted.');
   }
 }
 
@@ -103,20 +239,80 @@ export async function streamAnswer(
   },
   callbacks: StreamCallbacks
 ): Promise<void> {
-  const response = await fetch('/api/ai/answer', {
-    method: 'POST',
-    headers: buildApiHeaders(params.profile),
-    body: JSON.stringify({
-      question: params.question,
-      transcriptContext: params.transcriptContext,
-      profile: params.profile,
-      mode: params.mode,
-      followUpAction: params.followUpAction,
-    }),
-    signal: params.signal,
-  });
+  if (params.profile.aiProvider === 'ollama') {
+    let safeOllamaUrl: string;
+    try {
+      safeOllamaUrl = parseSafeClientOllamaUrl(params.profile.ollamaBaseUrl);
+    } catch (err) {
+      callbacks.onError(err instanceof Error ? err.message : 'Invalid Ollama URL.');
+      return;
+    }
 
-  await consumeSseStream(response, callbacks);
+    const model = params.profile.ollamaModel?.trim() || DEFAULT_OLLAMA_MODEL;
+    const systemInstruction = buildInterviewSystemInstruction(
+      params.profile,
+      params.mode,
+      params.followUpAction
+    );
+    const userPrompt = [
+      params.transcriptContext ? `Recent live transcript:\n${params.transcriptContext}` : '',
+      params.question
+        ? `Target question / prompt to answer:\n${params.question}`
+        : 'Answer the latest question from the transcript.',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    try {
+      const response = await fetch(`${safeOllamaUrl}/api/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model,
+          stream: true,
+          messages: [
+            { role: 'system', content: systemInstruction },
+            { role: 'user', content: userPrompt },
+          ],
+        }),
+        signal: params.signal,
+      });
+      await consumeDirectOllamaStream(response, safeOllamaUrl, model, callbacks, params.signal);
+    } catch (err) {
+      if (isAbortException(err, params.signal)) {
+        callbacks.onCancel?.();
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Network error';
+      callbacks.onError(
+        `Could not reach local Ollama at ${safeOllamaUrl}: ${msg}. Ensure "ollama serve" is running.`
+      );
+    }
+    return;
+  }
+
+  try {
+    const response = await fetch('/api/ai/answer', {
+      method: 'POST',
+      headers: buildApiHeaders(params.profile),
+      body: JSON.stringify({
+        question: params.question,
+        transcriptContext: params.transcriptContext,
+        profile: params.profile,
+        mode: params.mode,
+        followUpAction: params.followUpAction,
+      }),
+      signal: params.signal,
+    });
+
+    await consumeSseStream(response, callbacks, params.signal);
+  } catch (err) {
+    if (isAbortException(err, params.signal)) {
+      callbacks.onCancel?.();
+      return;
+    }
+    callbacks.onError(err instanceof Error ? err.message : 'Failed to connect to AI service.');
+  }
 }
 
 export async function streamScreenAnalysis(
@@ -130,20 +326,28 @@ export async function streamScreenAnalysis(
   },
   callbacks: StreamCallbacks
 ): Promise<void> {
-  const response = await fetch('/api/ai/analyze-screen', {
-    method: 'POST',
-    headers: buildApiHeaders(),
-    body: JSON.stringify({
-      imageBase64: params.imageBase64,
-      mimeType: params.mimeType,
-      transcriptContext: params.transcriptContext,
-      profile: params.profile,
-      prompt: params.prompt,
-    }),
-    signal: params.signal,
-  });
+  try {
+    const response = await fetch('/api/ai/analyze-screen', {
+      method: 'POST',
+      headers: buildApiHeaders(params.profile),
+      body: JSON.stringify({
+        imageBase64: params.imageBase64,
+        mimeType: params.mimeType,
+        transcriptContext: params.transcriptContext,
+        profile: params.profile,
+        prompt: params.prompt,
+      }),
+      signal: params.signal,
+    });
 
-  await consumeSseStream(response, callbacks);
+    await consumeSseStream(response, callbacks, params.signal);
+  } catch (err) {
+    if (isAbortException(err, params.signal)) {
+      callbacks.onCancel?.();
+      return;
+    }
+    callbacks.onError(err instanceof Error ? err.message : 'Failed to analyze screen capture.');
+  }
 }
 
 export async function streamAskBackQuestions(
@@ -155,18 +359,26 @@ export async function streamAskBackQuestions(
   },
   callbacks: StreamCallbacks
 ): Promise<void> {
-  const response = await fetch('/api/ai/ask-back', {
-    method: 'POST',
-    headers: buildApiHeaders(),
-    body: JSON.stringify({
-      transcriptContext: params.transcriptContext,
-      recentTopics: params.recentTopics,
-      profile: params.profile,
-    }),
-    signal: params.signal,
-  });
+  try {
+    const response = await fetch('/api/ai/ask-back', {
+      method: 'POST',
+      headers: buildApiHeaders(params.profile),
+      body: JSON.stringify({
+        transcriptContext: params.transcriptContext,
+        recentTopics: params.recentTopics,
+        profile: params.profile,
+      }),
+      signal: params.signal,
+    });
 
-  await consumeSseStream(response, callbacks);
+    await consumeSseStream(response, callbacks, params.signal);
+  } catch (err) {
+    if (isAbortException(err, params.signal)) {
+      callbacks.onCancel?.();
+      return;
+    }
+    callbacks.onError(err instanceof Error ? err.message : 'Failed to generate follow-up questions.');
+  }
 }
 
 export async function transcribeAudioChunk(
@@ -199,6 +411,60 @@ export async function analyzeResumeVsJdFit(params: {
   ollamaBaseUrl?: string;
   ollamaModel?: string;
 }): Promise<FitAnalysisResult> {
+  if (params.aiProvider === 'ollama') {
+    const safeOllamaUrl = parseSafeClientOllamaUrl(params.ollamaBaseUrl);
+    const model = params.ollamaModel?.trim() || DEFAULT_OLLAMA_MODEL;
+    const { systemInstruction, prompt } = buildFitAnalysisPrompts({
+      resumeSummary: params.resumeSummary,
+      jobDescription: params.jobDescription,
+      targetRoleCategory: params.targetRoleCategory,
+      targetRole: params.targetRole || 'Software Engineer',
+      company: params.company || 'Target Company',
+      preferredLanguage: params.preferredLanguage || 'Python',
+      responseLanguage: params.responseLanguage || 'English',
+    });
+
+    const jsonSchemaReminder = [
+      'Return ONLY valid JSON with this exact structure (no markdown fences, no commentary):',
+      '{"matchScore": 0-100 integer, "scoreSummary": "1 concise sentence", "skillGaps": [{"area": "string", "probeReason": "string"}], "predictedQuestions": [{"question": "string", "readyAnswer": "string"}]}',
+      'Provide exactly 3 items in skillGaps and exactly 3 items in predictedQuestions.',
+    ].join('\n');
+
+    const response = await fetch(`${safeOllamaUrl}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model,
+        stream: false,
+        format: 'json',
+        messages: [
+          { role: 'system', content: `${systemInstruction}\n\n${jsonSchemaReminder}` },
+          { role: 'user', content: prompt },
+        ],
+      }),
+    });
+
+    if (!response.ok) {
+      throw new Error(`Local Ollama error (${response.status}) at ${safeOllamaUrl} for model "${model}".`);
+    }
+
+    const payload = (await response.json()) as { message?: { content?: string }; response?: string };
+    const rawText = (payload.message?.content ?? payload.response ?? '').trim();
+    const sanitizedJson = rawText
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/i, '')
+      .trim();
+    const parsed = JSON.parse(sanitizedJson) as Partial<FitAnalysisResult>;
+    return {
+      matchScore: Math.max(0, Math.min(100, Math.round(Number(parsed.matchScore) || 0))),
+      scoreSummary: (parsed.scoreSummary ?? '').trim() || 'Fit analysis complete.',
+      skillGaps: Array.isArray(parsed.skillGaps) ? parsed.skillGaps.slice(0, 3) : [],
+      predictedQuestions: Array.isArray(parsed.predictedQuestions)
+        ? parsed.predictedQuestions.slice(0, 3)
+        : [],
+    };
+  }
+
   const response = await fetch('/api/ai/analyze-fit', {
     method: 'POST',
     headers: buildApiHeaders(params),
@@ -219,38 +485,26 @@ export async function analyzeResumeVsJdFit(params: {
 }
 
 export async function fetchOllamaInstalledModels(baseUrl: string): Promise<string[]> {
-  const cleanUrl = (baseUrl.trim() || 'http://localhost:11434').replace(/\/+$/, '');
+  const safeUrl = parseSafeClientOllamaUrl(baseUrl);
 
-  const extractModelNames = (payload: { models?: Array<{ name?: string; model?: string }> }): string[] => {
-    if (!Array.isArray(payload.models)) return [];
-    const names = payload.models
-      .map((m) => (m.name || m.model || '').trim())
-      .filter(Boolean);
-    return Array.from(new Set(names));
-  };
-
+  let directRes: Response;
   try {
-    const directRes = await fetch(`${cleanUrl}/api/tags`, { method: 'GET' });
-    if (directRes.ok) {
-      const json = (await directRes.json()) as { models?: Array<{ name?: string; model?: string }> };
-      return extractModelNames(json);
-    }
-  } catch {
-    // Fallback to backend proxy if browser CORS or Mixed Content blocks direct localhost call
-  }
-
-  const proxyRes = await fetch(`/api/ollama/tags?baseUrl=${encodeURIComponent(cleanUrl)}`);
-  const proxyData = (await proxyRes.json()) as {
-    models?: string[];
-    error?: string;
-  };
-  if (!proxyRes.ok) {
+    directRes = await fetch(`${safeUrl}/api/tags`, { method: 'GET' });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Network error';
     throw new Error(
-      proxyData.error ||
-        `Could not connect to Ollama at ${cleanUrl}. Ensure Ollama is running ("ollama serve").`
+      `Could not connect to local Ollama at ${safeUrl} (${msg}). Ensure Ollama is running ("ollama serve") and allow browser origin if needed.`
     );
   }
-  return Array.isArray(proxyData.models) ? proxyData.models : [];
+
+  if (!directRes.ok) {
+    throw new Error(`Local Ollama returned HTTP ${directRes.status} at ${safeUrl}/api/tags.`);
+  }
+
+  const json = (await directRes.json()) as { models?: Array<{ name?: string; model?: string }> };
+  if (!Array.isArray(json.models)) return [];
+  const names = json.models.map((m) => (m.name || m.model || '').trim()).filter(Boolean);
+  return Array.from(new Set(names));
 }
 
 function extractFallbackTechnicalTerms(answers: AnswerCard[], transcript: TranscriptEntry[]): string {

@@ -303,7 +303,7 @@ export function ContextSetupView({ profile, onUpdateProfile, onBackToHud }: Cont
         <div className="space-y-0.5">
           <h2 className="text-xs font-semibold text-white">Desktop Installer &amp; 1-Click Web App</h2>
           <p className="text-xs text-slate-400">
-            Get the native Windows (.exe) stealth overlay or install Gravix-Pulse directly from your browser.
+            Get the native Windows (.exe) desktop app or install Gravix-Pulse directly from your browser.
           </p>
         </div>
         <AppInstallButtons />

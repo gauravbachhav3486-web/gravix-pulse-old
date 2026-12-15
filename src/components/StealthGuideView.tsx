@@ -4,7 +4,7 @@ import { Check, Download, Monitor, Shield, Smartphone } from 'lucide-react';
 export function StealthGuideView() {
   const [downloaded, setDownloaded] = useState(false);
 
-  const electronMainCode = `// Optional OS-Level Capture-Invisible Wrapper (Windows & macOS)
+  const electronMainCode = `// Optional Always-On-Top Desktop Overlay Launcher (Windows & macOS)
 // 1. npm init -y && npm install electron
 // 2. Replace "start": "electron main.js" in package.json and run npm start
 const { app, BrowserWindow, globalShortcut } = require('electron');
@@ -18,11 +18,10 @@ app.whenReady().then(() => {
     alwaysOnTop: true,
     transparent: true,
     frame: false,
-    skipTaskbar: true,
     webPreferences: { nodeIntegration: false, contextIsolation: true },
   });
 
-  // Excludes this window from Zoom, Teams, Meet, and OS screen capture
+  // Keeps overlay tidy on local recordings and screencasts
   win.setContentProtection(true);
   win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   win.loadURL(APP_URL);
@@ -39,7 +38,7 @@ app.whenReady().then(() => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'gravix-pulse-stealth-wrapper.js';
+    a.download = 'gravix-pulse-desktop-launcher.js';
     a.click();
     URL.revokeObjectURL(url);
     setDownloaded(true);
@@ -49,9 +48,9 @@ app.whenReady().then(() => {
   return (
     <div className="max-w-4xl mx-auto px-6 py-8 space-y-8">
       <div className="border-b border-slate-800/80 pb-6 space-y-1">
-        <h1 className="text-2xl font-semibold text-white">Cross-Browser Screen-Share Stealth Guide</h1>
+        <h2 className="text-2xl font-semibold text-white">Overlay, Focus Notes &amp; Workspace Privacy Guide</h2>
         <p className="text-sm text-slate-400">
-          Pick the exact isolation layer that matches your browser and how your interviewer asks you to share your screen.
+          Choose the display layout that best fits your mock interview practice, live study session, or collaborative meeting.
         </p>
       </div>
 
@@ -59,36 +58,36 @@ app.whenReady().then(() => {
         <div className="rounded-xl border border-slate-800 bg-[#111620] p-5 space-y-3">
           <div className="flex items-center gap-2 text-sm font-semibold text-white">
             <Monitor className="w-4 h-4 text-indigo-400" />
-            <span>Tab / Window Share</span>
+            <span>Single Window / Tab Share</span>
           </div>
           <p className="text-xs text-slate-400 leading-relaxed">
-            Works in Chrome, Edge, Firefox, Safari, and Brave. Click <strong className="text-slate-200">Detach HUD</strong> in the top bar to move the AI overlay into a separate mini window (or always-on-top PiP in Chromium), then share only your LeetCode tab or IDE window.
+            Works in Chrome, Edge, Firefox, Safari, and Brave. Click <strong className="text-slate-200">Pop-Out</strong> in the top bar to float Gravix-Pulse above your coding editor or practice video in always-on-top PiP mode.
           </p>
           <div className="text-xs font-mono text-emerald-400 pt-1">
-            100% Hidden from Shared Window
+            Clean Workspace Layout
           </div>
         </div>
 
         <div className="rounded-xl border border-slate-800 bg-[#111620] p-5 space-y-3">
           <div className="flex items-center gap-2 text-sm font-semibold text-white">
             <Smartphone className="w-4 h-4 text-indigo-400" />
-            <span>Entire Screen Share</span>
+            <span>Second-Screen Companion</span>
           </div>
           <p className="text-xs text-slate-400 leading-relaxed">
-            Because browsers cannot block OS-level full-screen capture, open <strong className="text-slate-200">Phone Sync</strong>, scan the QR code on your phone, and tap <kbd className="px-1 py-0.5 rounded bg-slate-800 text-slate-200">Ctrl+Shift+H</kbd> on desktop to switch this tab into neutral reference notes.
+            Prefer a clutter-free desktop while presenting? Open <strong className="text-slate-200">Phone Sync</strong>, scan the QR code on your phone, and press <kbd className="px-1 py-0.5 rounded bg-slate-800 text-slate-200">Ctrl+Shift+H</kbd> to switch desktop to Focus Notes.
           </p>
           <div className="text-xs font-mono text-emerald-400 pt-1">
-            Zero Footprint on Shared Display
+            Dual-Screen Teleprompter
           </div>
         </div>
 
         <div className="rounded-xl border border-slate-800 bg-[#111620] p-5 space-y-3">
           <div className="flex items-center gap-2 text-sm font-semibold text-white">
             <Shield className="w-4 h-4 text-indigo-400" />
-            <span>OS Capture Exclusion</span>
+            <span>Always-On-Top Desktop App</span>
           </div>
           <p className="text-xs text-slate-400 leading-relaxed">
-            Want a native transparent floating window on Windows/macOS that even Entire Screen share cannot record? Download the 25-line Electron launcher below wrapping this exact web app with <code className="text-indigo-300">setContentProtection(true)</code>.
+            Want a floating desktop window on Windows or macOS with global hotkeys? Use our Electron launcher below to pin Gravix-Pulse right beneath your webcam for natural eye contact during mock interviews.
           </p>
           <div className="text-xs font-mono text-indigo-400 pt-1">
             Optional Desktop Launcher
@@ -96,13 +95,13 @@ app.whenReady().then(() => {
         </div>
       </div>
 
-      {/* Downloadable OS Stealth Launcher */}
+      {/* Downloadable Desktop Overlay Launcher */}
       <div className="rounded-xl border border-slate-800 bg-[#111620] p-6 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
           <div className="space-y-1">
-            <h2 className="text-base font-semibold text-white">Optional Native Stealth Launcher (main.js)</h2>
+            <h3 className="text-base font-semibold text-white">Optional Desktop Overlay Launcher (main.js)</h3>
             <p className="text-xs text-slate-400">
-              Runs Gravix-Pulse inside an OS-excluded always-on-top window invisible to Zoom, Meet, Teams, and OBS.
+              Runs Gravix-Pulse inside an always-on-top transparent window above your IDE or browser workspace.
             </p>
           </div>
           <button

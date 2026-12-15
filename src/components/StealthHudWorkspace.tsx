@@ -30,6 +30,8 @@ import type {
   CopilotProfile,
   FollowUpAction,
   PreferredLanguage,
+  RatingRoleTag,
+  RatingsSummary,
   ResponseLanguage,
   RoleCategory,
   RoomPresence,
@@ -52,6 +54,7 @@ import {
   type TeleprompterSpeed,
 } from '../utils/storage';
 import { MarkdownRenderer } from './MarkdownRenderer';
+import { RatingPillButton, RatingsFeedbackPopover } from './RatingsFeedbackPopover';
 
 interface StealthHudWorkspaceProps {
   profile: CopilotProfile;
@@ -77,6 +80,12 @@ interface StealthHudWorkspaceProps {
   hudPos: HudPosition | null;
   onChangeHudPos: (pos: HudPosition | null) => void;
   registerCommandHandler: (handler: (cmd: string, customPrompt?: string) => void) => void;
+  ratingsSummary: RatingsSummary;
+  onUpdateRatingsSummary: (next: RatingsSummary) => void;
+  isPoppedOut?: boolean;
+  pipWindow?: Window | null;
+  onTogglePopOut?: () => Promise<unknown>;
+  onAutoOpenPopOut?: () => Promise<{ opened: boolean; mode: string }>;
 }
 
 interface BrowserSpeechRecognitionEvent {
@@ -183,6 +192,16 @@ function countWords(text: string): number {
   return text.trim().split(/\s+/).filter(Boolean).length;
 }
 
+function isQualifiedAutoQuestion(phrase: string): boolean {
+  const trimmed = phrase.trim();
+  if (!trimmed) return false;
+  if (trimmed.includes('?')) return true;
+  if (/^(what|why|how|explain|write|difference|kay|kya|kasa)\b/i.test(trimmed)) {
+    return true;
+  }
+  return countWords(trimmed) >= 6;
+}
+
 export function StealthHudWorkspace({
   profile,
   stealthConfig,
@@ -207,6 +226,12 @@ export function StealthHudWorkspace({
   hudPos,
   onChangeHudPos,
   registerCommandHandler,
+  ratingsSummary,
+  onUpdateRatingsSummary,
+  isPoppedOut = false,
+  pipWindow = null,
+  onTogglePopOut,
+  onAutoOpenPopOut,
 }: StealthHudWorkspaceProps) {
   const isElectron = Boolean(window.gravixElectron?.isElectron);
   const [liveMode, setLiveMode] = useState(false);
@@ -220,6 +245,7 @@ export function StealthHudWorkspace({
 
   const [askBarOpen, setAskBarOpen] = useState(false);
   const [roleQuickOpen, setRoleQuickOpen] = useState(false);
+  const [ratingPopoverOpen, setRatingPopoverOpen] = useState(false);
   const [snapModalOpen, setSnapModalOpen] = useState(false);
   const [snapDragOver, setSnapDragOver] = useState(false);
   const [answerDrawerOpen, setAnswerDrawerOpen] = useState(false);
@@ -236,6 +262,8 @@ export function StealthHudWorkspace({
   const [teleprompterPaused, setTeleprompterPaused] = useState(false);
   const [teleprompterHoverPaused, setTeleprompterHoverPaused] = useState(false);
   const [toast, setToast] = useState<{ id: number; kind: 'info' | 'error'; message: string } | null>(null);
+  const [transcribeError, setTranscribeError] = useState<string | null>(null);
+  const [tabAudioLevel, setTabAudioLevel] = useState(0);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [pastedPreview, setPastedPreview] = useState<string | null>(null);
 
@@ -253,18 +281,22 @@ export function StealthHudWorkspace({
 
   const micStreamRef = useRef<MediaStream | null>(null);
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
-  const micRecorderRef = useRef<MediaRecorder | null>(null);
-  const micTimerRef = useRef<number | null>(null);
+  const micClipLoopStopRef = useRef<(() => void) | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const animFrameRef = useRef<number | null>(null);
+  const micMeterIntervalRef = useRef<number | null>(null);
 
   const tabAudioStreamRef = useRef<MediaStream | null>(null);
-  const tabRecorderRef = useRef<MediaRecorder | null>(null);
-  const tabTimerRef = useRef<number | null>(null);
+  const tabAudioCtxRef = useRef<AudioContext | null>(null);
+  const tabAnimFrameRef = useRef<number | null>(null);
+  const tabMeterIntervalRef = useRef<number | null>(null);
+  const tabClipLoopStopRef = useRef<(() => void) | null>(null);
   const armedScreenStreamRef = useRef<MediaStream | null>(null);
   const armedVideoRef = useRef<HTMLVideoElement | null>(null);
   const lastSnapAtRef = useRef<number>(0);
   const triggerInstantSnapRef = useRef<((options?: { allowToggleModal?: boolean }) => Promise<void>) | null>(null);
+  const onAutoOpenPopOutRef = useRef(onAutoOpenPopOut);
+  onAutoOpenPopOutRef.current = onAutoOpenPopOut;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const askInputRef = useRef<HTMLInputElement | null>(null);
   const snapDropzoneRef = useRef<HTMLDivElement | null>(null);
@@ -278,18 +310,23 @@ export function StealthHudWorkspace({
 
   const isLiveSession = liveMode || micActive || tabAudioActive || screenArmed;
 
-  const clampHudPosition = useCallback((x: number, y: number, barWidth?: number): HudPosition => {
-    const width = barWidth ?? hudRef.current?.getBoundingClientRect().width ?? Math.min(680, window.innerWidth - 16);
-    const maxLeft = Math.max(4, window.innerWidth - width - 4);
-    const maxTop = Math.max(4, window.innerHeight - 52);
-    return {
-      x: Math.round(Math.min(Math.max(4, x), maxLeft)),
-      y: Math.round(Math.min(Math.max(4, y), maxTop)),
-    };
-  }, []);
+  const clampHudPosition = useCallback(
+    (x: number, y: number, barWidth?: number): HudPosition => {
+      const maxHudW = isElectron ? 680 : 760;
+      const width =
+        barWidth ?? hudRef.current?.getBoundingClientRect().width ?? Math.min(maxHudW, window.innerWidth - 16);
+      const maxLeft = Math.max(4, window.innerWidth - width - 4);
+      const maxTop = Math.max(4, window.innerHeight - 52);
+      return {
+        x: Math.round(Math.min(Math.max(4, x), maxLeft)),
+        y: Math.round(Math.min(Math.max(4, y), maxTop)),
+      };
+    },
+    [isElectron]
+  );
 
   useEffect(() => {
-    if (isElectron || !hudPos) return;
+    if (isElectron || isPoppedOut || !hudPos) return;
     const handleResize = () => {
       const clamped = clampHudPosition(hudPos.x, hudPos.y);
       if (clamped.x !== hudPos.x || clamped.y !== hudPos.y) {
@@ -299,11 +336,11 @@ export function StealthHudWorkspace({
     handleResize();
     window.addEventListener('resize', handleResize);
     return () => window.removeEventListener('resize', handleResize);
-  }, [isElectron, hudPos, clampHudPosition, onChangeHudPos]);
+  }, [isElectron, isPoppedOut, hudPos, clampHudPosition, onChangeHudPos]);
 
   const handleGripPointerDown = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
-      if (isElectron || e.button !== 0 || !hudRef.current) return;
+      if (isElectron || isPoppedOut || e.button !== 0 || !hudRef.current) return;
       e.preventDefault();
 
       const el = hudRef.current;
@@ -360,14 +397,14 @@ export function StealthHudWorkspace({
       window.addEventListener('pointerup', onPointerUp);
       window.addEventListener('pointercancel', onPointerUp);
     },
-    [isElectron, clampHudPosition, onChangeHudPos]
+    [isElectron, isPoppedOut, clampHudPosition, onChangeHudPos]
   );
 
   const handleGripDoubleClick = useCallback(() => {
-    if (isElectron || !hudPos) return;
+    if (isElectron || isPoppedOut || !hudPos) return;
     onChangeHudPos(null);
     showToast('HUD pinned back to top-center');
-  }, [isElectron, hudPos, onChangeHudPos, showToast]);
+  }, [isElectron, isPoppedOut, hudPos, onChangeHudPos, showToast]);
 
   const transcriptRef = useRef(transcript);
   transcriptRef.current = transcript;
@@ -390,9 +427,31 @@ export function StealthHudWorkspace({
   const autoTriggerBufferRef = useRef<string>('');
   const silenceTimerRef = useRef<number | null>(null);
   const lastAutoTriggeredTextRef = useRef<string>('');
+  const lastDispatchedAutoTextRef = useRef<string>('');
+  const lastUserTypingAtRef = useRef<number>(0);
   const triggerAnswerRef = useRef<
     ((questionText: string, modeOverride?: 'qa' | 'coding', followUpAction?: FollowUpAction) => Promise<void>) | null
   >(null);
+
+  const isUserCurrentlyTyping = useCallback((): boolean => {
+    if (Date.now() - lastUserTypingAtRef.current < 2500) {
+      return true;
+    }
+    const checkActiveInput = (win: Window | null | undefined): boolean => {
+      try {
+        const el = win?.document?.activeElement as HTMLElement | null | undefined;
+        if (!el) return false;
+        return (
+          el.tagName === 'INPUT' ||
+          el.tagName === 'TEXTAREA' ||
+          Boolean(el.isContentEditable)
+        );
+      } catch {
+        return false;
+      }
+    };
+    return checkActiveInput(window) || checkActiveInput(pipWindow);
+  }, [pipWindow]);
 
   const clearSilenceAutoTrigger = useCallback((clearBuffer = false) => {
     if (silenceTimerRef.current !== null) {
@@ -404,20 +463,48 @@ export function StealthHudWorkspace({
     }
   }, []);
 
+  const scheduleSilenceAutoTriggerRef = useRef<(delayMs?: number, allowSameQueue?: boolean) => void>(
+    () => {}
+  );
+
   const flushAutoTriggerBuffer = useCallback(() => {
     silenceTimerRef.current = null;
     const phrase = autoTriggerBufferRef.current.trim();
+    if (!autoTriggerEnabledRef.current || !phrase) {
+      autoTriggerBufferRef.current = '';
+      return;
+    }
+    if (isUserCurrentlyTyping()) {
+      scheduleSilenceAutoTriggerRef.current(1500, true);
+      return;
+    }
+    if (!isQualifiedAutoQuestion(phrase)) {
+      return;
+    }
+    if (phrase.toLowerCase() === lastDispatchedAutoTextRef.current.toLowerCase()) {
+      autoTriggerBufferRef.current = '';
+      return;
+    }
     autoTriggerBufferRef.current = '';
-    if (!autoTriggerEnabledRef.current) return;
-    if (countWords(phrase) < 4) return;
-    if (phrase === lastAutoTriggeredTextRef.current) return;
     lastAutoTriggeredTextRef.current = phrase;
+    lastDispatchedAutoTextRef.current = phrase;
     void triggerAnswerRef.current?.(phrase);
-  }, []);
+  }, [isUserCurrentlyTyping]);
 
   const scheduleSilenceAutoTrigger = useCallback(
-    (delayMs = 1500) => {
+    (delayMs = 1500, allowSameQueue = false) => {
       if (!autoTriggerEnabledRef.current) return;
+      const candidate = autoTriggerBufferRef.current.trim();
+      if (!isQualifiedAutoQuestion(candidate)) return;
+      const normalizedCandidate = candidate.toLowerCase();
+      if (
+        !allowSameQueue &&
+        (normalizedCandidate === lastAutoTriggeredTextRef.current.toLowerCase() ||
+          normalizedCandidate === lastDispatchedAutoTextRef.current.toLowerCase())
+      ) {
+        return;
+      }
+      lastAutoTriggeredTextRef.current = candidate;
       if (silenceTimerRef.current !== null) {
         window.clearTimeout(silenceTimerRef.current);
       }
@@ -427,6 +514,8 @@ export function StealthHudWorkspace({
     },
     [flushAutoTriggerBuffer]
   );
+
+  scheduleSilenceAutoTriggerRef.current = scheduleSilenceAutoTrigger;
 
   useEffect(() => {
     if (!stealthConfig.autoTriggerQuestions) {
@@ -472,7 +561,7 @@ export function StealthHudWorkspace({
       const displayPrompt =
         followUpAction && cleanQuestion
           ? `${cleanQuestion} (${followUpAction.replace('_', ' ')})`
-          : cleanQuestion || 'Answer latest interviewer question';
+          : cleanQuestion || 'Answer latest speaker question';
 
       onStartAnswer({
         id: cardId,
@@ -485,7 +574,7 @@ export function StealthHudWorkspace({
 
       await streamAnswer(
         {
-          question: cleanQuestion || 'Answer the interviewer’s latest question based on the transcript.',
+          question: cleanQuestion || 'Answer the latest question based on the live transcript.',
           transcriptContext: context,
           profile,
           mode: effectiveMode,
@@ -495,8 +584,10 @@ export function StealthHudWorkspace({
         {
           onChunk: (delta) => onAppendAnswerChunk(cardId, delta),
           onDone: () => onCompleteAnswer(cardId, 'complete'),
+          onCancel: () => {
+            onCompleteAnswer(cardId, 'cancelled', 'Cancelled');
+          },
           onError: (msg) => {
-            if (msg.includes('aborted')) return;
             onCompleteAnswer(cardId, 'error', msg);
             showToast(msg, 'error');
           },
@@ -542,7 +633,7 @@ export function StealthHudWorkspace({
 
     onStartAnswer({
       id: cardId,
-      prompt: 'Questions to Ask Interviewer (Ask Back)',
+      prompt: 'Follow-Up Questions to Ask (Ask Back)',
       mode: 'qa',
       markdownContent: '',
       status: 'streaming',
@@ -559,8 +650,10 @@ export function StealthHudWorkspace({
       {
         onChunk: (delta) => onAppendAnswerChunk(cardId, delta),
         onDone: () => onCompleteAnswer(cardId, 'complete'),
+        onCancel: () => {
+          onCompleteAnswer(cardId, 'cancelled', 'Cancelled');
+        },
         onError: (msg) => {
-          if (msg.includes('aborted')) return;
           onCompleteAnswer(cardId, 'error', msg);
           showToast(msg, 'error');
         },
@@ -620,8 +713,10 @@ export function StealthHudWorkspace({
         {
           onChunk: (delta) => onAppendAnswerChunk(cardId, delta),
           onDone: () => onCompleteAnswer(cardId, 'complete'),
+          onCancel: () => {
+            onCompleteAnswer(cardId, 'cancelled', 'Cancelled');
+          },
           onError: (msg) => {
-            if (msg.includes('aborted')) return;
             onCompleteAnswer(cardId, 'error', msg);
             showToast(msg, 'error');
           },
@@ -977,16 +1072,19 @@ export function StealthHudWorkspace({
   triggerInstantSnapRef.current = handleCaptureScreenFrame;
 
   const handleAnswerLast = useCallback(() => {
+    const pendingPhrase = autoTriggerBufferRef.current.trim();
     const interviewerLines = transcriptRef.current.filter((t) => t.speaker === 'interviewer');
-    const lastLine =
-      interviewerLines[interviewerLines.length - 1] ??
-      transcriptRef.current[transcriptRef.current.length - 1];
-    if (!lastLine) {
+    const targetPhrase =
+      pendingPhrase ||
+      interviewerLines[interviewerLines.length - 1]?.text ||
+      transcriptRef.current[transcriptRef.current.length - 1]?.text;
+    if (!targetPhrase) {
       setAskBarOpen(true);
       setTimeout(() => askInputRef.current?.focus(), 40);
       return;
     }
-    void triggerAnswer(lastLine.text);
+    autoTriggerBufferRef.current = '';
+    void triggerAnswer(targetPhrase);
   }, [triggerAnswer]);
 
   // Register remote companion / mini-HUD commands
@@ -1050,7 +1148,7 @@ export function StealthHudWorkspace({
 
       if (!autoTriggerEnabledRef.current) return;
 
-      // If Tab Audio (interviewer's voice) is active, ignore Mic speech for auto-triggering
+      // If Tab Audio (remote speaker voice) is active, ignore Mic speech for auto-triggering
       if (tabAudioActiveRef.current && source !== 'tab-audio') {
         return;
       }
@@ -1059,9 +1157,16 @@ export function StealthHudWorkspace({
         return;
       }
 
-      autoTriggerBufferRef.current = autoTriggerBufferRef.current
-        ? `${autoTriggerBufferRef.current} ${cleaned}`
-        : cleaned;
+      const currentBuffer = autoTriggerBufferRef.current.trim();
+      if (
+        currentBuffer.toLowerCase() === cleaned.toLowerCase() ||
+        currentBuffer.toLowerCase().endsWith(cleaned.toLowerCase()) ||
+        lastDispatchedAutoTextRef.current.toLowerCase() === cleaned.toLowerCase()
+      ) {
+        return;
+      }
+
+      autoTriggerBufferRef.current = currentBuffer ? `${currentBuffer} ${cleaned}` : cleaned;
       scheduleSilenceAutoTrigger(1500);
     },
     [onAddTranscript, scheduleSilenceAutoTrigger]
@@ -1071,74 +1176,207 @@ export function StealthHudWorkspace({
     return spoken === 'auto' || spoken === 'mr-IN' || spoken === 'hi-IN';
   }, []);
 
-  const startGeminiMicChunkLoop = useCallback(
-    (stream: MediaStream) => {
-      if (micTimerRef.current) {
-        window.clearInterval(micTimerRef.current);
-        micTimerRef.current = null;
-      }
-      if (micRecorderRef.current && micRecorderRef.current.state !== 'inactive') {
-        micRecorderRef.current.stop();
-      }
+  const pickSupportedAudioMimeType = useCallback((): string => {
+    if (typeof MediaRecorder === 'undefined') return '';
+    const candidates = [
+      'audio/webm;codecs=opus',
+      'audio/webm',
+      'audio/mp4',
+      'audio/ogg;codecs=opus',
+      'audio/ogg',
+    ];
+    return candidates.find((c) => MediaRecorder.isTypeSupported(c)) ?? '';
+  }, []);
 
-      const mimeType = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : 'audio/ogg';
-      const recordChunk = () => {
-        if (!micStreamRef.current) return;
-        const recorder = new MediaRecorder(stream, { mimeType });
-        micRecorderRef.current = recorder;
+  const createStandaloneClipLoop = useCallback(
+    (params: {
+      stream: MediaStream;
+      sourceLabel: 'mic' | 'tab-audio';
+      clipDurationMs?: number;
+      minRmsThreshold?: number;
+      getPeakRms: () => number;
+      getSampleCount: () => number;
+      resetPeakRms: () => void;
+      isAudioMeterActive: () => boolean;
+      onTranscriptText: (text: string) => void;
+    }): (() => void) => {
+      const {
+        stream,
+        clipDurationMs = 3500,
+        minRmsThreshold = 0.004,
+        getPeakRms,
+        getSampleCount,
+        resetPeakRms,
+        isAudioMeterActive,
+        onTranscriptText,
+      } = params;
+
+      const preferredMime = pickSupportedAudioMimeType();
+      let cancelled = false;
+      let activeRecorder: MediaRecorder | null = null;
+      let stopTimeoutId: number | null = null;
+
+      const recordNextClip = () => {
+        if (cancelled) return;
+        const liveTracks = stream.getAudioTracks().filter((t) => t.readyState === 'live');
+        if (liveTracks.length === 0) return;
+
+        resetPeakRms();
+
+        let recorder: MediaRecorder;
+        try {
+          recorder = preferredMime
+            ? new MediaRecorder(stream, { mimeType: preferredMime })
+            : new MediaRecorder(stream);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Unable to start MediaRecorder for audio capture.';
+          setTranscribeError(msg);
+          showToast(msg, 'error');
+          return;
+        }
+
+        activeRecorder = recorder;
         const chunks: Blob[] = [];
+
         recorder.ondataavailable = (ev) => {
-          if (ev.data.size > 0) chunks.push(ev.data);
+          if (ev.data && ev.data.size > 0) {
+            chunks.push(ev.data);
+          }
         };
-        recorder.onstop = async () => {
+
+        recorder.onstop = () => {
+          if (stopTimeoutId !== null) {
+            window.clearTimeout(stopTimeoutId);
+            stopTimeoutId = null;
+          }
+
+          const observedPeak = getPeakRms();
+          const sampleCount = getSampleCount();
+          const meterRunning = isAudioMeterActive();
+
+          if (cancelled) {
+            return;
+          }
+
+          // Start the next standalone 3.5s clip immediately so every blob has a fresh container header
+          recordNextClip();
+
           if (chunks.length === 0) return;
-          const blob = new Blob(chunks, { type: mimeType });
-          if (blob.size < 1400) return;
+          const effectiveMime = recorder.mimeType || preferredMime || 'audio/webm';
+          const blob = new Blob(chunks, { type: effectiveMime });
+          if (blob.size < 1200) return;
+
+          // Only skip silent chunks when the RMS meter actually sampled live audio during this clip
+          if (meterRunning && sampleCount >= 2 && observedPeak < minRmsThreshold) {
+            return;
+          }
+
           const reader = new FileReader();
           reader.onloadend = async () => {
-            const base64 = reader.result as string;
+            if (cancelled) return;
+            const base64 = typeof reader.result === 'string' ? reader.result : '';
+            if (!base64) return;
             try {
-              const text = await transcribeAudioChunk(base64, mimeType, spokenLanguageRef.current);
-              if (text) {
-                setMicInterim('');
-                commitTranscriptLine(text, speakerModeRef.current, 'mic');
+              const text = await transcribeAudioChunk(
+                base64,
+                effectiveMime,
+                spokenLanguageRef.current
+              );
+              setTranscribeError(null);
+              if (text && !cancelled) {
+                onTranscriptText(text);
               }
-            } catch {
-              // Keep listening silently on transient chunk errors
+            } catch (err) {
+              const msg =
+                err instanceof Error ? err.message : 'Audio transcription failed.';
+              setTranscribeError(msg);
+              showToast(msg, 'error');
             }
           };
           reader.readAsDataURL(blob);
         };
+
+        // Never pass a timeslice to start(); stopping after 3.5s guarantees a valid WebM/MP4 header on every clip
         recorder.start();
-        window.setTimeout(() => {
-          if (recorder.state !== 'inactive') recorder.stop();
-        }, 2900);
+        stopTimeoutId = window.setTimeout(() => {
+          if (recorder.state === 'recording') {
+            recorder.stop();
+          }
+        }, clipDurationMs);
       };
 
-      recordChunk();
-      micTimerRef.current = window.setInterval(recordChunk, 3000);
+      recordNextClip();
+
+      return () => {
+        cancelled = true;
+        if (stopTimeoutId !== null) {
+          window.clearTimeout(stopTimeoutId);
+          stopTimeoutId = null;
+        }
+        if (activeRecorder && activeRecorder.state !== 'inactive') {
+          try {
+            activeRecorder.stop();
+          } catch {
+            // Ignore stop errors during teardown
+          }
+        }
+        activeRecorder = null;
+      };
     },
-    [commitTranscriptLine]
+    [pickSupportedAudioMimeType, showToast]
+  );
+
+  const micPeakRmsRef = useRef(0);
+  const micRmsSampleCountRef = useRef(0);
+  const tabPeakRmsRef = useRef(0);
+  const tabRmsSampleCountRef = useRef(0);
+
+  const startGeminiMicChunkLoop = useCallback(
+    (stream: MediaStream) => {
+      micClipLoopStopRef.current?.();
+      micClipLoopStopRef.current = createStandaloneClipLoop({
+        stream,
+        sourceLabel: 'mic',
+        clipDurationMs: 3500,
+        minRmsThreshold: 0.004,
+        getPeakRms: () => micPeakRmsRef.current,
+        getSampleCount: () => micRmsSampleCountRef.current,
+        resetPeakRms: () => {
+          micPeakRmsRef.current = 0;
+          micRmsSampleCountRef.current = 0;
+        },
+        isAudioMeterActive: () => audioCtxRef.current?.state === 'running',
+        onTranscriptText: (text) => {
+          setMicInterim('');
+          commitTranscriptLine(text, speakerModeRef.current, 'mic');
+        },
+      });
+    },
+    [commitTranscriptLine, createStandaloneClipLoop]
   );
 
   const stopMic = useCallback(() => {
     setMicActive(false);
     setMicInterim('');
     setMicLevel(0);
+    micPeakRmsRef.current = 0;
+    micRmsSampleCountRef.current = 0;
     if (!tabAudioActiveRef.current) {
+      setTranscribeError(null);
       clearSilenceAutoTrigger(true);
     }
-    if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
-    if (micTimerRef.current) {
-      window.clearInterval(micTimerRef.current);
-      micTimerRef.current = null;
+    if (micMeterIntervalRef.current !== null) {
+      window.clearInterval(micMeterIntervalRef.current);
+      micMeterIntervalRef.current = null;
     }
+    if (animFrameRef.current) {
+      cancelAnimationFrame(animFrameRef.current);
+      animFrameRef.current = null;
+    }
+    micClipLoopStopRef.current?.();
+    micClipLoopStopRef.current = null;
     recognitionRef.current?.stop();
     recognitionRef.current = null;
-    if (micRecorderRef.current && micRecorderRef.current.state !== 'inactive') {
-      micRecorderRef.current.stop();
-    }
-    micRecorderRef.current = null;
     micStreamRef.current?.getTracks().forEach((t) => t.stop());
     micStreamRef.current = null;
     audioCtxRef.current?.close().catch(() => {});
@@ -1157,15 +1395,11 @@ export function StealthHudWorkspace({
     const stream = micStreamRef.current;
     const prioritizeGemini = shouldPrioritizeGeminiMic(profile.spokenLanguage);
 
-    if (prioritizeGemini && !micTimerRef.current) {
+    if (prioritizeGemini && !micClipLoopStopRef.current) {
       startGeminiMicChunkLoop(stream);
-    } else if (!prioritizeGemini && micTimerRef.current && recognitionRef.current) {
-      window.clearInterval(micTimerRef.current);
-      micTimerRef.current = null;
-      if (micRecorderRef.current && micRecorderRef.current.state !== 'inactive') {
-        micRecorderRef.current.stop();
-      }
-      micRecorderRef.current = null;
+    } else if (!prioritizeGemini && micClipLoopStopRef.current && recognitionRef.current) {
+      micClipLoopStopRef.current();
+      micClipLoopStopRef.current = null;
     }
 
     const rec = recognitionRef.current;
@@ -1196,25 +1430,54 @@ export function StealthHudWorkspace({
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       micStreamRef.current = stream;
       setMicActive(true);
+      setTranscribeError(null);
 
       const AudioCtx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (AudioCtx) {
         const audioCtx = new AudioCtx();
+        void audioCtx.resume().catch(() => {});
         audioCtxRef.current = audioCtx;
         const source = audioCtx.createMediaStreamSource(stream);
         const analyser = audioCtx.createAnalyser();
-        analyser.fftSize = 256;
+        analyser.fftSize = 512;
         source.connect(analyser);
-        const dataArray = new Uint8Array(analyser.frequencyBinCount);
+        try {
+          const silentGain = audioCtx.createGain();
+          silentGain.gain.value = 0;
+          analyser.connect(silentGain);
+          silentGain.connect(audioCtx.destination);
+        } catch {
+          // Ignore silent sink failure
+        }
+        const timeDomainData = new Uint8Array(analyser.fftSize);
+
+        const sampleMicRms = () => {
+          if (!micStreamRef.current) return;
+          if (audioCtx.state === 'suspended') {
+            void audioCtx.resume().catch(() => {});
+          }
+          analyser.getByteTimeDomainData(timeDomainData);
+          let sumSq = 0;
+          for (let i = 0; i < timeDomainData.length; i += 1) {
+            const sample = (timeDomainData[i] - 128) / 128;
+            sumSq += sample * sample;
+          }
+          const rms = Math.sqrt(sumSq / timeDomainData.length);
+          micRmsSampleCountRef.current += 1;
+          if (rms > micPeakRmsRef.current) {
+            micPeakRmsRef.current = rms;
+          }
+          setMicLevel(Math.min(100, Math.round(rms * 450)));
+        };
+
+        // Interval guarantees RMS sampling continues even when main tab is backgrounded
+        micMeterIntervalRef.current = window.setInterval(sampleMicRms, 120);
 
         const updateMeter = () => {
-          analyser.getByteFrequencyData(dataArray);
-          let sum = 0;
-          for (let i = 0; i < dataArray.length; i += 1) sum += dataArray[i];
-          const avg = sum / dataArray.length;
-          setMicLevel(Math.min(100, Math.round((avg / 128) * 100)));
+          if (!micStreamRef.current) return;
+          sampleMicRms();
           animFrameRef.current = requestAnimationFrame(updateMeter);
         };
         updateMeter();
@@ -1270,7 +1533,7 @@ export function StealthHudWorkspace({
             stopMic();
           } else if (
             (err.error === 'network' || err.error === 'language-not-supported') &&
-            !micTimerRef.current &&
+            !micClipLoopStopRef.current &&
             micStreamRef.current
           ) {
             startGeminiMicChunkLoop(micStreamRef.current);
@@ -1290,7 +1553,7 @@ export function StealthHudWorkspace({
         try {
           rec.start();
         } catch {
-          if (!micTimerRef.current) {
+          if (!micClipLoopStopRef.current) {
             startGeminiMicChunkLoop(stream);
           }
         }
@@ -1323,18 +1586,28 @@ export function StealthHudWorkspace({
 
   const stopTabAudio = useCallback(() => {
     setTabAudioActive(false);
+    setTabAudioLevel(0);
+    tabPeakRmsRef.current = 0;
+    tabRmsSampleCountRef.current = 0;
     clearSilenceAutoTrigger(true);
     setSpeakerMode('interviewer');
-    if (tabTimerRef.current) {
-      window.clearInterval(tabTimerRef.current);
-      tabTimerRef.current = null;
+    if (!micStreamRef.current) {
+      setTranscribeError(null);
     }
-    if (tabRecorderRef.current && tabRecorderRef.current.state !== 'inactive') {
-      tabRecorderRef.current.stop();
+    if (tabMeterIntervalRef.current !== null) {
+      window.clearInterval(tabMeterIntervalRef.current);
+      tabMeterIntervalRef.current = null;
     }
-    tabRecorderRef.current = null;
+    if (tabAnimFrameRef.current) {
+      cancelAnimationFrame(tabAnimFrameRef.current);
+      tabAnimFrameRef.current = null;
+    }
+    tabClipLoopStopRef.current?.();
+    tabClipLoopStopRef.current = null;
     tabAudioStreamRef.current?.getTracks().forEach((t) => t.stop());
     tabAudioStreamRef.current = null;
+    tabAudioCtxRef.current?.close().catch(() => {});
+    tabAudioCtxRef.current = null;
   }, [clearSilenceAutoTrigger]);
 
   const fallbackToMicOnly = useCallback(async () => {
@@ -1356,6 +1629,7 @@ export function StealthHudWorkspace({
     }
 
     setToast(null);
+    setTranscribeError(null);
 
     if (typeof navigator.mediaDevices?.getDisplayMedia !== 'function') {
       await fallbackToMicOnly();
@@ -1388,45 +1662,84 @@ export function StealthHudWorkspace({
         track.onended = () => stopTabAudio();
       });
 
-      const mimeType = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : 'audio/ogg';
-
-      const captureAudioWindow = () => {
-        if (
-          !tabAudioStreamRef.current ||
-          audioOnlyStream.getAudioTracks().every((t) => t.readyState === 'ended')
-        ) {
-          return;
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (AudioCtx) {
+        const audioCtx = new AudioCtx();
+        void audioCtx.resume().catch(() => {});
+        tabAudioCtxRef.current = audioCtx;
+        const source = audioCtx.createMediaStreamSource(audioOnlyStream);
+        const analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 512;
+        source.connect(analyser);
+        try {
+          const silentGain = audioCtx.createGain();
+          silentGain.gain.value = 0;
+          analyser.connect(silentGain);
+          silentGain.connect(audioCtx.destination);
+        } catch {
+          // Ignore silent sink failure
         }
-        const recorder = new MediaRecorder(audioOnlyStream, { mimeType });
-        tabRecorderRef.current = recorder;
-        const chunks: Blob[] = [];
-        recorder.ondataavailable = (ev) => {
-          if (ev.data.size > 0) chunks.push(ev.data);
-        };
-        recorder.onstop = async () => {
-          if (chunks.length === 0) return;
-          const blob = new Blob(chunks, { type: mimeType });
-          if (blob.size < 1800) return;
-          const reader = new FileReader();
-          reader.onloadend = async () => {
-            const base64 = reader.result as string;
-            try {
-              const text = await transcribeAudioChunk(base64, mimeType, spokenLanguageRef.current);
-              if (text) commitTranscriptLine(text, 'interviewer', 'tab-audio');
-            } catch {
-              // Ignore transient chunk error
-            }
-          };
-          reader.readAsDataURL(blob);
-        };
-        recorder.start();
-        window.setTimeout(() => {
-          if (recorder.state !== 'inactive') recorder.stop();
-        }, 2900);
-      };
+        const timeDomainData = new Uint8Array(analyser.fftSize);
 
-      captureAudioWindow();
-      tabTimerRef.current = window.setInterval(captureAudioWindow, 3000);
+        const sampleTabRms = () => {
+          if (!tabAudioStreamRef.current) return;
+          if (audioCtx.state === 'suspended') {
+            void audioCtx.resume().catch(() => {});
+          }
+          analyser.getByteTimeDomainData(timeDomainData);
+          let sumSq = 0;
+          for (let i = 0; i < timeDomainData.length; i += 1) {
+            const sample = (timeDomainData[i] - 128) / 128;
+            sumSq += sample * sample;
+          }
+          const rms = Math.sqrt(sumSq / timeDomainData.length);
+          tabRmsSampleCountRef.current += 1;
+          if (rms > tabPeakRmsRef.current) {
+            tabPeakRmsRef.current = rms;
+          }
+          setTabAudioLevel(Math.min(100, Math.round(rms * 450)));
+        };
+
+        // Interval guarantees Tab Audio RMS & waveform keep running when browser switches focus to Meet/YouTube
+        tabMeterIntervalRef.current = window.setInterval(sampleTabRms, 120);
+
+        const updateTabMeter = () => {
+          if (!tabAudioStreamRef.current) return;
+          sampleTabRms();
+          tabAnimFrameRef.current = requestAnimationFrame(updateTabMeter);
+        };
+        updateTabMeter();
+      }
+
+      tabClipLoopStopRef.current = createStandaloneClipLoop({
+        stream: audioOnlyStream,
+        sourceLabel: 'tab-audio',
+        clipDurationMs: 3500,
+        minRmsThreshold: 0.004,
+        getPeakRms: () => tabPeakRmsRef.current,
+        getSampleCount: () => tabRmsSampleCountRef.current,
+        resetPeakRms: () => {
+          tabPeakRmsRef.current = 0;
+          tabRmsSampleCountRef.current = 0;
+        },
+        isAudioMeterActive: () => tabAudioCtxRef.current?.state === 'running',
+        onTranscriptText: (text) => {
+          commitTranscriptLine(text, 'interviewer', 'tab-audio');
+        },
+      });
+
+      // Automatically launch Always-On-Top Document PiP overlay so user sees HUD above their Meeting/YouTube tab
+      if (!isElectron && onAutoOpenPopOutRef.current) {
+        const popResult = await onAutoOpenPopOutRef.current();
+        if (!popResult.opened && popResult.mode === 'blocked') {
+          showToast(
+            'Tab Audio active — click Pop-Out Overlay (⧉) in the HUD bar to float above your meeting tab.',
+            'info'
+          );
+        }
+      }
     } catch {
       await fallbackToMicOnly();
     }
@@ -1455,7 +1768,7 @@ export function StealthHudWorkspace({
     const handleGlobalHotkeys = (e: KeyboardEvent) => {
       const isCtrlOrCmd = e.ctrlKey || e.metaKey;
 
-      // Ctrl+Shift+H or double Esc for Panic Camouflage
+      // Ctrl+Shift+H for Focus Notes view
       if (isCtrlOrCmd && e.shiftKey && e.key.toLowerCase() === 'h') {
         e.preventDefault();
         if (window.gravixElectron?.isElectron) {
@@ -1474,23 +1787,31 @@ export function StealthHudWorkspace({
       // Ctrl + Enter or Alt + A for immediate answer generation
       if ((isCtrlOrCmd && e.key === 'Enter') || (e.altKey && !isCtrlOrCmd && e.code === 'KeyA')) {
         e.preventDefault();
+        const pendingAccumulated = autoTriggerBufferRef.current.trim();
         const interviewerLines = transcriptRef.current.filter((t) => t.speaker === 'interviewer');
         const targetText =
           promptInputRef.current.trim() ||
+          pendingAccumulated ||
           interviewerLines[interviewerLines.length - 1]?.text ||
           transcriptRef.current[transcriptRef.current.length - 1]?.text ||
           'Answer the interviewer’s latest question.';
         if (promptInputRef.current.trim()) {
           setPromptInput('');
         }
+        autoTriggerBufferRef.current = '';
         void triggerAnswer(targetText);
         return;
       }
     };
 
     window.addEventListener('keydown', handleGlobalHotkeys, { capture: true });
-    return () => window.removeEventListener('keydown', handleGlobalHotkeys, { capture: true });
-  }, [handleCaptureScreenFrame, triggerAnswer]);
+    const activePipWin = pipWindow && pipWindow !== window && !pipWindow.closed ? pipWindow : null;
+    activePipWin?.addEventListener('keydown', handleGlobalHotkeys, { capture: true });
+    return () => {
+      window.removeEventListener('keydown', handleGlobalHotkeys, { capture: true });
+      activePipWin?.removeEventListener('keydown', handleGlobalHotkeys, { capture: true });
+    };
+  }, [handleCaptureScreenFrame, pipWindow, triggerAnswer]);
 
   // Bind Alt+S instant screen capture ONLY when Live Mode / active session is ON
   useEffect(() => {
@@ -1559,17 +1880,32 @@ export function StealthHudWorkspace({
 
   const handlePromptSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!promptInput.trim()) return;
-    const q = promptInput.trim();
-    setPromptInput('');
-    void triggerAnswer(q);
+    const typed = promptInput.trim();
+    const pendingAccumulated = autoTriggerBufferRef.current.trim();
+    const latestLine =
+      pendingAccumulated ||
+      transcriptRef.current.filter((t) => t.speaker === 'interviewer').slice(-1)[0]?.text ||
+      transcriptRef.current[transcriptRef.current.length - 1]?.text ||
+      '';
+    const targetQuestion = typed || latestLine;
+    if (!targetQuestion) return;
+    if (typed) setPromptInput('');
+    autoTriggerBufferRef.current = '';
+    void triggerAnswer(targetQuestion);
   };
 
   const handleAskButtonClick = () => {
     onCloseSettings();
     onCloseHelp();
     setRoleQuickOpen(false);
+    setRatingPopoverOpen(false);
     setSnapModalOpen(false);
+    const pendingAccumulated = autoTriggerBufferRef.current.trim();
+    if (!askBarOpen && (micActive || tabAudioActive) && countWords(pendingAccumulated) >= 2) {
+      autoTriggerBufferRef.current = '';
+      void triggerAnswer(pendingAccumulated);
+      return;
+    }
     const nextOpen = !askBarOpen;
     setAskBarOpen(nextOpen);
     if (nextOpen) {
@@ -1581,8 +1917,18 @@ export function StealthHudWorkspace({
     onCloseSettings();
     onCloseHelp();
     setAskBarOpen(false);
+    setRatingPopoverOpen(false);
     setSnapModalOpen(false);
     setRoleQuickOpen((prev) => !prev);
+  };
+
+  const handleRatingPillClick = () => {
+    onCloseSettings();
+    onCloseHelp();
+    setAskBarOpen(false);
+    setRoleQuickOpen(false);
+    setSnapModalOpen(false);
+    setRatingPopoverOpen((prev) => !prev);
   };
 
   const roleBadge =
@@ -1631,9 +1977,10 @@ export function StealthHudWorkspace({
       return;
     }
 
+    const hostWindow = pipWindow && !pipWindow.closed ? pipWindow : window;
     const pxPerSec = teleprompterSpeed === 2 ? 54 : teleprompterSpeed === 1.5 ? 36 : 22;
     let rafId = 0;
-    let lastTs = performance.now();
+    let lastTs = hostWindow.performance.now();
 
     const tick = (now: number) => {
       const dtMs = Math.min(80, Math.max(0, now - lastTs));
@@ -1652,20 +1999,22 @@ export function StealthHudWorkspace({
         }
       }
 
-      rafId = window.requestAnimationFrame(tick);
+      rafId = hostWindow.requestAnimationFrame(tick);
     };
 
-    rafId = window.requestAnimationFrame(tick);
-    return () => window.cancelAnimationFrame(rafId);
+    rafId = hostWindow.requestAnimationFrame(tick);
+    return () => hostWindow.cancelAnimationFrame(rafId);
   }, [
     activeCardId,
     answerDrawerOpen,
+    pipWindow,
     teleprompterEnabled,
     teleprompterHoverPaused,
     teleprompterPaused,
     teleprompterSpeed,
   ]);
-  const liveTranscriptVisible = (micActive || tabAudioActive) && (Boolean(micInterim) || transcript.length > 0) && !askBarOpen;
+  const liveTranscriptVisible =
+    (micActive || tabAudioActive || Boolean(transcribeError)) && !askBarOpen;
   const liveArmPromptVisible =
     isLiveSession &&
     !isElectron &&
@@ -1679,11 +2028,19 @@ export function StealthHudWorkspace({
     answerDrawerOpen ||
     askBarOpen ||
     roleQuickOpen ||
+    ratingPopoverOpen ||
     settingsOpen ||
     helpOpen ||
     liveTranscriptVisible ||
     snapModalOpen ||
     liveArmPromptVisible;
+
+  const defaultRatingRoleTag: RatingRoleTag =
+    profile.targetRoleCategory === 'data-analyst' || profile.targetRoleCategory === 'data-scientist'
+      ? 'Data Analyst'
+      : profile.targetRoleCategory === 'python-fullstack'
+        ? 'Full-Stack'
+        : 'SDE';
 
   const frostedSurfaceStyle = {
     backgroundColor: `rgba(12, 16, 24, ${stealthConfig.hudOpacity})`,
@@ -1698,15 +2055,20 @@ export function StealthHudWorkspace({
         ? 'bg-indigo-400'
         : 'bg-slate-500';
 
-  const hudPositionStyle: CSSProperties =
-    !isElectron && hudPos
+  const hudMaxWidthCss = isElectron ? 'min(680px, 95vw)' : 'min(820px, 95vw)';
+
+  const hudPositionStyle: CSSProperties = isPoppedOut
+    ? {
+        width: '100%',
+      }
+    : !isElectron && hudPos
       ? {
           position: 'fixed',
           top: `${hudPos.y}px`,
           left: `${hudPos.x}px`,
           transform: 'none',
           zIndex: 9999,
-          width: 'min(680px, 95vw)',
+          width: hudMaxWidthCss,
         }
       : {
           position: 'fixed',
@@ -1714,7 +2076,7 @@ export function StealthHudWorkspace({
           left: '50%',
           transform: 'translateX(-50%)',
           zIndex: 9999,
-          width: 'min(680px, 95vw)',
+          width: hudMaxWidthCss,
         };
 
   return (
@@ -1727,26 +2089,38 @@ export function StealthHudWorkspace({
           window.gravixElectron?.setIgnoreMouseEvents(true, { forward: true });
         }
       }}
-      className={`w-[95vw] max-w-[680px] rounded-[16px] border shadow-[0_14px_44px_rgba(0,0,0,0.58)] overflow-hidden transition-[box-shadow,border-color] duration-200 ${
-        isDraggingHud ? 'border-indigo-400/40 select-none' : 'border-white/10'
-      }`}
+      className={`${
+        isPoppedOut
+          ? 'w-full rounded-none border-b border-white/10 shadow-none'
+          : `w-[95vw] ${isElectron ? 'max-w-[680px]' : 'max-w-[820px]'} rounded-[16px] border shadow-[0_14px_44px_rgba(0,0,0,0.58)] ${
+              isDraggingHud ? 'border-indigo-400/40 select-none' : 'border-white/10'
+            }`
+      } overflow-hidden transition-[box-shadow,border-color] duration-200`}
     >
-      {/* Top Control Bar — 2 clean rows on mobile (<640px), single sleek horizontal bar on desktop (>=640px) */}
-      <div className="px-2.5 py-2 sm:py-1.5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-1.5 sm:gap-1 select-none">
+      {/* Top Control Bar — 2 clean rows on mobile & 680px PiP (<768px), single sleek horizontal bar on desktop (>=768px) */}
+      <div
+        className={`px-2.5 ${
+          isElectron ? 'md:px-2' : 'md:px-2.5'
+        } py-2 md:py-1.5 flex flex-wrap md:flex-nowrap items-center justify-between gap-1.5 md:gap-1 select-none`}
+      >
         {/* Row 1 Left (order-1): Drag Handle + Gravix-Pulse Status Badge */}
         <div
           onPointerDown={handleGripPointerDown}
           onDoubleClick={handleGripDoubleClick}
           title={
-            isElectron
-              ? 'Drag to move overlay window'
-              : hudPos
-                ? 'Drag anywhere to move · Double-click to pin back to top-center'
-                : 'Drag anywhere to move · Pinned at top-center'
+            isPoppedOut
+              ? 'Floating Always-On-Top Overlay'
+              : isElectron
+                ? 'Drag to move overlay window'
+                : hudPos
+                  ? 'Drag anywhere to move · Double-click to pin back to top-center'
+                  : 'Drag anywhere to move · Pinned at top-center'
           }
           className={`${
-            isElectron ? 'app-drag' : 'touch-none'
-          } order-1 flex items-center gap-1.5 pr-1 text-slate-300 hover:text-white cursor-grab active:cursor-grabbing shrink-0 select-none`}
+            isElectron ? 'app-drag' : isPoppedOut ? '' : 'touch-none'
+          } order-1 flex items-center gap-1.5 pr-1 text-slate-300 hover:text-white ${
+            isPoppedOut ? 'cursor-default' : 'cursor-grab active:cursor-grabbing'
+          } shrink-0 select-none`}
         >
           <GripVertical className="w-3.5 h-3.5 text-slate-500" />
           <span className={`w-2 h-2 rounded-full shrink-0 ${statusDotColor}`} />
@@ -1755,8 +2129,8 @@ export function StealthHudWorkspace({
           </span>
         </div>
 
-        {/* Row 2 on Mobile / Center on Desktop (order-3 sm:order-2): ALL Action Controls */}
-        <div className="app-no-drag order-3 sm:order-2 w-full sm:w-auto flex flex-wrap sm:flex-nowrap items-center gap-1.5 sm:gap-1 pt-1.5 sm:pt-0 border-t border-white/10 sm:border-t-0">
+        {/* Row 2 on Mobile/PiP / Center on Desktop (order-3 md:order-2): ALL Action Controls */}
+        <div className="app-no-drag order-3 md:order-2 w-full md:w-auto flex flex-wrap md:flex-nowrap items-center gap-1.5 md:gap-1 pt-1.5 md:pt-0 border-t border-white/10 md:border-t-0">
           {/* Live Session Toggle */}
           <button
             type="button"
@@ -1794,11 +2168,16 @@ export function StealthHudWorkspace({
             {micActive ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5 text-slate-400" />}
             <span>{micActive ? 'Live Mic' : 'Mic'}</span>
             {micActive && (
-              <span className="w-4 h-1.5 rounded-full bg-slate-800 overflow-hidden">
-                <span
-                  className="block h-full bg-emerald-400 transition-[width] duration-75"
-                  style={{ width: `${Math.max(15, micLevel)}%` }}
-                />
+              <span className="inline-flex items-end gap-[2px] h-3" aria-label={`Mic level ${micLevel}%`}>
+                {[0.35, 0.65, 1, 0.7, 0.4].map((weight, idx) => (
+                  <span
+                    key={idx}
+                    className="w-[2px] rounded-full bg-emerald-400 transition-[height] duration-75"
+                    style={{
+                      height: `${Math.max(20, Math.min(100, Math.round(micLevel * weight + 15)))}%`,
+                    }}
+                  />
+                ))}
               </span>
             )}
           </button>
@@ -1813,7 +2192,9 @@ export function StealthHudWorkspace({
                 ? 'Direct tab / system audio active (click to stop)'
                 : 'Optional: capture interviewer tab audio directly (falls back to Mic Mode if blocked)'
             }
-            className={`inline-flex items-center gap-1 h-7 px-2 text-[11px] font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer border ${
+            className={`inline-flex items-center gap-1 h-7 ${
+              isElectron ? 'px-1.5' : 'px-2'
+            } text-[11px] font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer border ${
               tabAudioActive
                 ? 'bg-indigo-500/25 text-indigo-300 border-indigo-400/40'
                 : 'bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white border-white/10'
@@ -1821,6 +2202,19 @@ export function StealthHudWorkspace({
           >
             {tabAudioActive ? <Volume2 className="w-3 h-3" /> : <VolumeX className="w-3 h-3 text-slate-400" />}
             <span>{tabAudioActive ? 'Tab Audio' : '+ Tab Audio'}</span>
+            {tabAudioActive && (
+              <span className="inline-flex items-end gap-[2px] h-3" aria-label={`Tab audio level ${tabAudioLevel}%`}>
+                {[0.35, 0.7, 1, 0.65, 0.4].map((weight, idx) => (
+                  <span
+                    key={idx}
+                    className="w-[2px] rounded-full bg-indigo-300 transition-[height] duration-75"
+                    style={{
+                      height: `${Math.max(20, Math.min(100, Math.round(tabAudioLevel * weight + 15)))}%`,
+                    }}
+                  />
+                ))}
+              </span>
+            )}
           </button>
 
           {/* Instant Snap Screen Button */}
@@ -1881,6 +2275,33 @@ export function StealthHudWorkspace({
             <span aria-hidden="true">📜</span>
           </button>
 
+          {/* Pop-Out Always-On-Top Overlay (Document PiP / Popup) */}
+          {!isElectron && onTogglePopOut && (
+            <button
+              type="button"
+              onClick={() => void onTogglePopOut()}
+              aria-label={isPoppedOut ? 'Dock overlay back to tab' : 'Pop-Out Overlay'}
+              aria-pressed={isPoppedOut}
+              title={
+                isPoppedOut
+                  ? 'Overlay popped out (always-on-top) · Click to dock back into main tab'
+                  : 'Pop-Out Always-On-Top Overlay (⧉) so HUD stays visible over Google Meet / YouTube'
+              }
+              className={`inline-flex items-center justify-center gap-1 h-7 px-2 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                isPoppedOut
+                  ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/45 shadow-[0_0_12px_rgba(16,185,129,0.28)]'
+                  : 'bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white border-white/10'
+              }`}
+            >
+              <span aria-hidden="true" className="text-[13px] leading-none">
+                ⧉
+              </span>
+              <span className="hidden xl:inline text-[11px]">
+                {isPoppedOut ? 'Dock' : 'Pop-Out'}
+              </span>
+            </button>
+          )}
+
           <input
             ref={fileInputRef}
             type="file"
@@ -1890,8 +2311,8 @@ export function StealthHudWorkspace({
           />
         </div>
 
-        {/* Row 1 Right on Mobile / Right on Desktop (order-2 sm:order-3): Role/Lang Pill + Settings (⚙️) + Help (?) */}
-        <div className="app-no-drag order-2 sm:order-3 flex items-center gap-1 shrink-0">
+        {/* Row 1 Right on Mobile/PiP / Right on Desktop (order-2 md:order-3): Role/Lang Pill + Rating Pill + Settings (⚙️) + Help (?) */}
+        <div className="app-no-drag order-2 md:order-3 flex items-center gap-1 shrink-0">
           <button
             type="button"
             onClick={handleRolePillClick}
@@ -1902,24 +2323,31 @@ export function StealthHudWorkspace({
                 : 'bg-white/5 hover:bg-white/10 text-slate-300 border-white/10'
             }`}
           >
-            <span className="sm:hidden">
+            <span className="md:hidden">
               {roleBadge} · {replyBadge}
             </span>
-            <span className="hidden sm:inline">
+            <span className="hidden md:inline">
               {roleBadge} · {spokenBadge}→{replyBadge}
             </span>
           </button>
+
+          <RatingPillButton
+            summary={ratingsSummary}
+            active={ratingPopoverOpen}
+            onClick={handleRatingPillClick}
+          />
 
           <button
             type="button"
             onClick={() => {
               setRoleQuickOpen(false);
+              setRatingPopoverOpen(false);
               setSnapModalOpen(false);
               onCloseHelp();
               onToggleSettings();
             }}
             aria-label="Open Settings and Diagnostics"
-            title="Context Setup, Phone Sync, Diagnostics & Stealth Guide"
+            title="Context Setup, Phone Sync, Diagnostics & Privacy Guide"
             className={`inline-flex items-center justify-center w-7 h-7 rounded-lg border transition-colors shrink-0 cursor-pointer ${
               settingsOpen
                 ? 'bg-indigo-600 text-white border-indigo-400/50'
@@ -1933,6 +2361,7 @@ export function StealthHudWorkspace({
             type="button"
             onClick={() => {
               setRoleQuickOpen(false);
+              setRatingPopoverOpen(false);
               setSnapModalOpen(false);
               onCloseSettings();
               onToggleHelp();
@@ -1949,6 +2378,18 @@ export function StealthHudWorkspace({
           </button>
         </div>
       </div>
+
+      {/* Rate Gravix-Pulse & Community Feedback Popover */}
+      {ratingPopoverOpen && (
+        <div className="app-no-drag border-t border-white/10 p-2.5 bg-black/20">
+          <RatingsFeedbackPopover
+            summary={ratingsSummary}
+            defaultRoleTag={defaultRatingRoleTag}
+            onUpdatedSummary={onUpdateRatingsSummary}
+            onClose={() => setRatingPopoverOpen(false)}
+          />
+        </div>
+      )}
 
       {/* Single Auto-Dismissing Toast (Clears after 3s, never stacks) */}
       {toast && (
@@ -1970,52 +2411,102 @@ export function StealthHudWorkspace({
         </div>
       )}
 
-      {/* Auto-Expanded Live Transcript Strip (Shown only while actively streaming speech) */}
+      {/* Auto-Expanded Live Subtitle & Audio Waveform Strip */}
       {liveTranscriptVisible && (
-        <div className="app-no-drag border-t border-white/10 bg-black/25 px-3.5 py-1.5 flex items-center justify-between gap-2 text-xs">
-          <div className="min-w-0 flex items-center gap-2">
-            <span className="font-mono text-[11px] text-emerald-300 shrink-0">
-              {micInterim
-                ? 'Live'
-                : stealthConfig.autoTriggerQuestions
-                  ? tabAudioActive
-                    ? 'Tab · Auto'
-                    : 'Auto 1.5s'
-                  : 'Heard'}
-            </span>
-            <span className="text-slate-200 truncate">
-              {micInterim || transcript[transcript.length - 1]?.text}
-            </span>
-          </div>
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => void triggerAskBack()}
-              title="Generate 2 sharp questions to ask the interviewer"
-              className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-indigo-200 bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/30 rounded cursor-pointer whitespace-nowrap"
-            >
-              <HelpCircle className="w-3 h-3" />
-              <span>Ask Back</span>
-            </button>
-            {transcript.length > 0 && (
+        <div className="app-no-drag border-t border-white/10 bg-black/30 px-3.5 py-2 space-y-1.5 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0 flex items-center gap-2">
+              {/* Live Audio Waveform / Volume Meter */}
+              <span
+                className="inline-flex items-end gap-[2px] h-3.5 shrink-0"
+                title={`Audio input level: ${tabAudioActive ? tabAudioLevel : micLevel}%`}
+              >
+                {[0.3, 0.65, 1, 0.8, 0.45].map((weight, idx) => {
+                  const activeLevel = tabAudioActive ? tabAudioLevel : micLevel;
+                  const heightPct = Math.max(18, Math.min(100, Math.round(activeLevel * weight + 14)));
+                  return (
+                    <span
+                      key={idx}
+                      className={`w-[2.5px] rounded-full transition-[height] duration-75 ${
+                        tabAudioActive ? 'bg-indigo-400' : 'bg-emerald-400'
+                      }`}
+                      style={{ height: `${heightPct}%` }}
+                    />
+                  );
+                })}
+              </span>
+
+              <span
+                className={`font-mono text-[11px] shrink-0 ${
+                  tabAudioActive ? 'text-indigo-300' : 'text-emerald-300'
+                }`}
+              >
+                {micInterim
+                  ? 'Live'
+                  : stealthConfig.autoTriggerQuestions
+                    ? tabAudioActive
+                      ? 'Tab · Auto 1.5s'
+                      : 'Mic · Auto 1.5s'
+                    : tabAudioActive
+                      ? 'Tab Audio'
+                      : 'Mic Heard'}
+              </span>
+
+              <span className="text-slate-100 truncate">
+                {micInterim ||
+                  transcript[transcript.length - 1]?.text ||
+                  (tabAudioActive
+                    ? 'Listening to YouTube / Meet tab audio (3.5s clips)...'
+                    : 'Listening for speech...')}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
-                onClick={handleAnswerLast}
-                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-white bg-indigo-600 hover:bg-indigo-500 rounded cursor-pointer whitespace-nowrap"
+                onClick={() => void triggerAskBack()}
+                title="Generate 2 sharp questions to ask the interviewer"
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-indigo-200 bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/30 rounded cursor-pointer whitespace-nowrap"
               >
-                <Zap className="w-3 h-3" />
-                <span>Answer</span>
+                <HelpCircle className="w-3 h-3" />
+                <span>Ask Back</span>
               </button>
-            )}
-            <button
-              type="button"
-              onClick={onClearTranscript}
-              title="Clear transcript"
-              className="p-1 text-slate-400 hover:text-white cursor-pointer"
-            >
-              <Trash2 className="w-3 h-3" />
-            </button>
+              {transcript.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleAnswerLast}
+                  title="Send latest transcript to AI immediately (Ctrl+Enter)"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-white bg-indigo-600 hover:bg-indigo-500 rounded cursor-pointer whitespace-nowrap"
+                >
+                  <Zap className="w-3 h-3" />
+                  <span>Answer</span>
+                </button>
+              )}
+              {transcript.length > 0 && (
+                <button
+                  type="button"
+                  onClick={onClearTranscript}
+                  title="Clear transcript"
+                  className="p-1 text-slate-400 hover:text-white cursor-pointer"
+                >
+                  <Trash2 className="w-3 h-3" />
+                </button>
+              )}
+            </div>
           </div>
+
+          {transcribeError && (
+            <div className="rounded-md border border-red-500/35 bg-red-950/50 px-2.5 py-1 flex items-center justify-between gap-2 text-[11px] text-red-200">
+              <span className="truncate">Transcription error: {transcribeError}</span>
+              <button
+                type="button"
+                onClick={() => setTranscribeError(null)}
+                className="text-red-300 hover:text-white cursor-pointer shrink-0"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -2258,7 +2749,13 @@ export function StealthHudWorkspace({
               ref={askInputRef}
               type="text"
               value={promptInput}
-              onChange={(e) => setPromptInput(e.target.value)}
+              onChange={(e) => {
+                lastUserTypingAtRef.current = Date.now();
+                setPromptInput(e.target.value);
+              }}
+              onKeyDown={() => {
+                lastUserTypingAtRef.current = Date.now();
+              }}
               placeholder="Ask anything, paste coding screen (Ctrl+V), or press Enter..."
               className="flex-1 h-8 px-2.5 text-xs rounded-lg bg-black/40 border border-white/10 text-white placeholder:text-slate-500 focus:outline-none focus:border-indigo-400"
             />
@@ -2323,7 +2820,7 @@ export function StealthHudWorkspace({
                 onChange={(e) => onUpdateStealth({ autoTriggerQuestions: e.target.checked })}
                 className="accent-indigo-500 cursor-pointer"
               />
-              <span>Hands-free auto-answer (1.5s pause, 4+ words)</span>
+              <span>Hands-free auto-answer (1.5s pause on questions or 6+ words)</span>
             </label>
             <span className="font-mono tabular-nums flex items-center gap-2">
               <button
@@ -2364,11 +2861,29 @@ export function StealthHudWorkspace({
                 {activeCard.prompt}
               </span>
               <span className="text-[11px] font-mono tabular-nums text-slate-400 shrink-0">
-                {activeCard.status === 'streaming' ? 'Streaming...' : activeCard.createdAt}
+                {activeCard.status === 'streaming'
+                  ? 'Streaming...'
+                  : activeCard.status === 'cancelled'
+                    ? 'Cancelled'
+                    : activeCard.status === 'error'
+                      ? 'Failed'
+                      : activeCard.createdAt}
               </span>
             </div>
 
             <div className="flex items-center gap-1 shrink-0">
+              {activeCard.status === 'streaming' && (
+                <button
+                  type="button"
+                  onClick={() => abortControllerRef.current?.abort()}
+                  title="Stop streaming response"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-rose-200 hover:text-white bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/35 rounded cursor-pointer whitespace-nowrap"
+                >
+                  <X className="w-3 h-3" />
+                  <span>Stop</span>
+                </button>
+              )}
+
               {answers.length > 1 && (
                 <div className="flex items-center gap-0.5 text-[11px] font-mono tabular-nums text-slate-300 mr-1">
                   <button
@@ -2400,7 +2915,7 @@ export function StealthHudWorkspace({
               <button
                 type="button"
                 onClick={() => void triggerAskBack()}
-                title="Generate 2 smart questions to ask the interviewer at the end of the call"
+                title="Generate 2 thoughtful follow-up questions to ask"
                 className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-indigo-200 hover:text-white bg-indigo-500/20 hover:bg-indigo-500/35 border border-indigo-400/30 rounded cursor-pointer whitespace-nowrap"
               >
                 <HelpCircle className="w-3 h-3" />
@@ -2500,18 +3015,39 @@ export function StealthHudWorkspace({
               if (teleprompterHoverPaused) setTeleprompterHoverPaused(false);
             }}
             className={`${
-              teleprompterEnabled ? 'max-h-[320px] py-4 px-5' : 'max-h-[260px] px-3.5 py-2.5'
+              isPoppedOut
+                ? teleprompterEnabled
+                  ? 'max-h-[175px] py-3 px-4'
+                  : 'max-h-[195px] px-3.5 py-2.5'
+                : teleprompterEnabled
+                  ? 'max-h-[320px] py-4 px-5'
+                  : 'max-h-[260px] px-3.5 py-2.5'
             } overflow-y-auto space-y-2.5`}
           >
             {activeCard.status === 'streaming' && !activeCard.markdownContent && (
-              <div className="space-y-2 py-1">
+              <div className="space-y-2 py-1" role="status" aria-live="polite">
+                <div className="flex items-center gap-2 text-xs text-indigo-300">
+                  <span className="inline-block w-2 h-2 rounded-full bg-indigo-400 animate-pulse" />
+                  <span>Generating response...</span>
+                </div>
                 <div className="h-3 w-3/4 rounded bg-slate-800/70" />
                 <div className="h-3 w-1/2 rounded bg-slate-800/50" />
               </div>
             )}
 
+            {activeCard.status === 'cancelled' && (
+              <div className="rounded-lg border border-amber-500/30 bg-amber-950/30 px-3 py-2 text-xs text-amber-200">
+                Cancelled — streaming stopped.
+              </div>
+            )}
+
             {activeCard.status === 'error' && activeCard.errorMessage && (
-              <div className="text-xs text-red-300">{activeCard.errorMessage}</div>
+              <div
+                role="alert"
+                className="rounded-lg border border-red-500/35 bg-red-950/45 px-3 py-2 text-xs text-red-200"
+              >
+                {activeCard.errorMessage}
+              </div>
             )}
 
             <MarkdownRenderer

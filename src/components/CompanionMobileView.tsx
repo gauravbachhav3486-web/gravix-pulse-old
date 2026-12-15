@@ -5,11 +5,13 @@ import { MarkdownRenderer } from './MarkdownRenderer';
 
 interface CompanionMobileViewProps {
   roomCode: string;
+  roomToken: string;
   mode: 'phone' | 'mini-hud';
 }
 
-export function CompanionMobileView({ roomCode, mode }: CompanionMobileViewProps) {
+export function CompanionMobileView({ roomCode, roomToken, mode }: CompanionMobileViewProps) {
   const [connected, setConnected] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [desktopCount, setDesktopCount] = useState(0);
   const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
   const [answers, setAnswers] = useState<AnswerCard[]>([]);
@@ -19,18 +21,28 @@ export function CompanionMobileView({ roomCode, mode }: CompanionMobileViewProps
 
   useEffect(() => {
     document.title = mode === 'mini-hud' ? 'Gravix-Pulse Mini HUD' : `Gravix-Pulse Phone · ${roomCode}`;
+    if (!roomToken || roomToken.length < 16) {
+      setConnected(false);
+      setAuthError('Missing or invalid room session token. Please scan the latest QR code from Settings -> Phone Sync.');
+      return;
+    }
+
+    setAuthError(null);
     let reconnectTimer: number | null = null;
     let isUnmounted = false;
 
     const connect = () => {
       if (isUnmounted) return;
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsUrl = `${protocol}//${window.location.host}/ws?room=${encodeURIComponent(roomCode)}&role=companion`;
+      const wsUrl = `${protocol}//${window.location.host}/ws?room=${encodeURIComponent(
+        roomCode
+      )}&token=${encodeURIComponent(roomToken)}&role=companion`;
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
 
       ws.onopen = () => {
         setConnected(true);
+        setAuthError(null);
       };
 
       ws.onmessage = (event) => {
@@ -106,8 +118,12 @@ export function CompanionMobileView({ roomCode, mode }: CompanionMobileViewProps
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         setConnected(false);
+        if (ev.code === 4401 || ev.code === 4403) {
+          setAuthError('Room session token is invalid or expired. Please re-scan the QR code in Settings -> Phone Sync.');
+          return;
+        }
         if (!isUnmounted) {
           reconnectTimer = window.setTimeout(connect, 2000);
         }
@@ -121,7 +137,7 @@ export function CompanionMobileView({ roomCode, mode }: CompanionMobileViewProps
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       wsRef.current?.close();
     };
-  }, [roomCode, mode]);
+  }, [roomCode, roomToken, mode]);
 
   const sendCommand = (command: string, promptText?: string) => {
     if (wsRef.current?.readyState === WebSocket.OPEN) {
@@ -152,9 +168,9 @@ export function CompanionMobileView({ roomCode, mode }: CompanionMobileViewProps
       {/* Compact Header */}
       <header className="px-4 py-3 border-b border-slate-800/90 bg-[#0D1118]/95 backdrop-blur-md flex items-center justify-between gap-3 sticky top-0 z-20">
         <div className="flex items-center gap-2.5 min-w-0">
-          <span className="text-sm font-semibold text-white whitespace-nowrap">Gravix-Pulse</span>
+          <h1 className="text-sm font-semibold text-white whitespace-nowrap">Gravix-Pulse</h1>
           <span className="text-xs text-slate-500 font-mono tabular-nums truncate">
-            {roomCode} · {desktopCount > 0 ? 'Desktop Linked' : 'Waiting for Desktop'}
+            {roomCode.slice(0, 6)}… · {desktopCount > 0 ? 'Desktop Linked' : 'Waiting for Desktop'}
           </span>
         </div>
         <div className="flex items-center gap-2 text-xs shrink-0">
@@ -167,11 +183,17 @@ export function CompanionMobileView({ roomCode, mode }: CompanionMobileViewProps
           ) : (
             <span className="inline-flex items-center gap-1 text-amber-400">
               <WifiOff className="w-3.5 h-3.5" />
-              <span>Syncing</span>
+              <span>{authError ? 'Auth Error' : 'Syncing'}</span>
             </span>
           )}
         </div>
       </header>
+
+      {authError && (
+        <div role="alert" className="mx-4 mt-3 rounded-lg border border-red-500/35 bg-red-950/45 px-3 py-2 text-xs text-red-200">
+          {authError}
+        </div>
+      )}
 
       {/* Remote Quick Triggers */}
       <div className="px-4 py-2.5 border-b border-slate-800/70 bg-[#0E131B] flex items-center gap-2 overflow-x-auto">
@@ -208,6 +230,18 @@ export function CompanionMobileView({ roomCode, mode }: CompanionMobileViewProps
           <span>Code Only</span>
         </button>
       </div>
+
+      {/* Live Subtitle Strip for Mini-HUD Popup */}
+      {mode === 'mini-hud' && recentTranscript.length > 0 && (
+        <div className="px-3.5 py-2 border-b border-slate-800/80 bg-[#0D131D] flex items-center gap-2 text-xs">
+          <span className="font-mono text-[10px] text-emerald-300 shrink-0 uppercase">
+            {recentTranscript[recentTranscript.length - 1].speaker === 'interviewer' ? 'Heard' : 'You'}
+          </span>
+          <span className="text-slate-100 truncate">
+            {recentTranscript[recentTranscript.length - 1].text}
+          </span>
+        </div>
+      )}
 
       {/* Main Content */}
       <main className="flex-1 p-4 space-y-4 overflow-y-auto">

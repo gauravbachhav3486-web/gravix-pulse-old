@@ -1,6 +1,6 @@
 {
   "name": "Gravix-Pulse",
-  "description": "Cross-browser stealth AI interview and coding copilot with live audio, screen analysis, and phone companion sync.",
+  "description": "Real-time AI meeting, coding, and mock-interview practice copilot with webcam teleprompter, live audio, screen analysis, and companion sync.",
   "requestFramePermissions": ["microphone"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

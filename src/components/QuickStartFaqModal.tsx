@@ -1,12 +1,17 @@
 import { useMemo, useState } from 'react';
 import { ChevronDown, ChevronUp, KeyRound, Mic, Search, Settings, Sliders, X } from 'lucide-react';
+import type { RatingRoleTag, RatingsSummary } from '../types/copilot';
 import { AppInstallButtons } from './AppInstallButtons';
+import { RatingPillButton, RatingsFeedbackPopover } from './RatingsFeedbackPopover';
 
 interface QuickStartFaqModalProps {
   isElectron: boolean;
   topOffsetPx: number;
   onDismiss: () => void;
   onOpenSettings: () => void;
+  ratingsSummary: RatingsSummary;
+  defaultRoleTag?: RatingRoleTag;
+  onUpdateRatingsSummary: (next: RatingsSummary) => void;
 }
 
 interface FaqItem {
@@ -24,9 +29,9 @@ const FAQ_ITEMS: FaqItem[] = [
   },
   {
     id: 'earphones-tab-audio',
-    question: '2. How does it hear the interviewer on Google Meet/Zoom—can I wear earphones?',
+    question: '2. How does it capture audio from Google Meet, Zoom, or YouTube practice videos?',
     answer:
-      'Yes—you can wear earphones normally. Click "+ Tab Audio" in the floating HUD bar, select your Google Meet or Zoom browser tab, and make sure the "Share tab audio" checkbox is checked. Gravix-Pulse captures the interviewer’s audio directly from that tab even with headphones on.',
+      'You can wear earphones normally. Click "+ Tab Audio" in the floating HUD bar, select your browser tab, and make sure the "Share tab audio" checkbox is checked. Gravix-Pulse transcribes audio directly from that tab even with headphones on.',
   },
   {
     id: 'mixed-indian-languages',
@@ -35,16 +40,16 @@ const FAQ_ITEMS: FaqItem[] = [
       'Yes. Keep Spoken Language set to "Auto (MR/HI/EN)" (or choose mr-IN / hi-IN) so rolling audio chunks go to Gemini multimodal transcription. It understands natural Marathi, Hindi, Hinglish, and Menglish while keeping all technical keywords, SQL queries, Excel formulas, and code in crisp English.',
   },
   {
-    id: 'screen-share-stealth',
-    question: '4. Will the recruiter see this floating bar during screen sharing?',
+    id: 'screen-share-privacy',
+    question: '4. How do Focus Notes and Second-Screen Sync keep my workspace clean while presenting?',
     answer:
-      'In a browser, share only your coding or meeting tab/window—never "Entire Screen"—so the HUD tab stays unseen, or press Ctrl + Shift + H anytime to toggle instant Panic Camouflage. In the Windows desktop app, OS content protection hides the overlay even on full-screen shares. You can also scan the Phone Sync QR code in Settings (⚙️) to read answers on your phone.',
+      'In a browser, share only your target coding or slide tab so your personal workspace stays tidy, or press Ctrl + Shift + H anytime to toggle Focus Notes. You can also scan the Phone Sync QR code in Settings (⚙️) to review study prompts on your phone or tablet.',
   },
   {
     id: 'shortcuts-not-triggering',
     question: "5. Why didn't Alt + S or Ctrl + Enter trigger immediately?",
     answer:
-      'For zero-popup Alt + S screen grabs in a browser, toggle "Live" ON and click "Arm Screen Capture" once per session (the Windows desktop app captures silently without arming). For Ctrl + Enter (or Alt + A), make sure the browser window has focus or use the desktop app for OS-wide global shortcuts.',
+      'For zero-popup Alt + S screen grabs in a browser, toggle "Live" ON and click "Arm Screen Capture" once per session (the Windows desktop app captures frames directly without re-prompting). For Ctrl + Enter (or Alt + A), make sure the browser window has focus or use the desktop app for OS-wide shortcuts.',
   },
   {
     id: 'quota-backup-key',
@@ -65,9 +70,13 @@ export function QuickStartFaqModal({
   topOffsetPx,
   onDismiss,
   onOpenSettings,
+  ratingsSummary,
+  defaultRoleTag = 'SDE',
+  onUpdateRatingsSummary,
 }: QuickStartFaqModalProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [openFaqId, setOpenFaqId] = useState<string | null>(FAQ_ITEMS[0].id);
+  const [ratingOpen, setRatingOpen] = useState(false);
 
   const filteredFaqs = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -107,14 +116,21 @@ export function QuickStartFaqModal({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={onDismiss}
-          aria-label="Close Quick Start guide"
-          className="p-1 text-slate-400 hover:text-white cursor-pointer rounded-md hover:bg-white/5"
-        >
-          <X className="w-4 h-4" />
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          <RatingPillButton
+            summary={ratingsSummary}
+            active={ratingOpen}
+            onClick={() => setRatingOpen((prev) => !prev)}
+          />
+          <button
+            type="button"
+            onClick={onDismiss}
+            aria-label="Close Quick Start guide"
+            className="p-1 text-slate-400 hover:text-white cursor-pointer rounded-md hover:bg-white/5"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
       </div>
 
       {/* Scrollable Body */}
@@ -123,6 +139,14 @@ export function QuickStartFaqModal({
           isElectron ? 'max-h-[300px]' : 'max-h-[calc(100vh-170px)]'
         }`}
       >
+        {ratingOpen && (
+          <RatingsFeedbackPopover
+            summary={ratingsSummary}
+            defaultRoleTag={defaultRoleTag}
+            onUpdatedSummary={onUpdateRatingsSummary}
+            onClose={() => setRatingOpen(false)}
+          />
+        )}
         {/* 3-Step Quick Setup Banner */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
           <div className="rounded-xl border border-indigo-400/25 bg-indigo-950/25 p-3 space-y-1.5">
@@ -176,7 +200,7 @@ export function QuickStartFaqModal({
           <div className="space-y-0.5">
             <div className="text-xs font-semibold text-white">Desktop App &amp; 1-Click Install</div>
             <p className="text-[11px] text-slate-400">
-              Install as a standalone browser app or download the OS-stealth Windows desktop installer.
+              Install as a standalone browser app or download the Windows desktop companion installer.
             </p>
           </div>
           <AppInstallButtons compact />
@@ -253,7 +277,7 @@ export function QuickStartFaqModal({
         <span className="text-[11px] text-slate-400">
           Shortcuts: <kbd className="px-1 py-0.5 rounded bg-white/10 text-slate-200">Ctrl+Enter</kbd> Answer ·{' '}
           <kbd className="px-1 py-0.5 rounded bg-white/10 text-slate-200">Alt+S</kbd> Snap ·{' '}
-          <kbd className="px-1 py-0.5 rounded bg-white/10 text-slate-200">Ctrl+Shift+H</kbd> Camouflage
+          <kbd className="px-1 py-0.5 rounded bg-white/10 text-slate-200">Ctrl+Shift+H</kbd> Focus Notes
         </span>
 
         <div className="flex items-center gap-2 shrink-0">

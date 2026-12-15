@@ -6,13 +6,32 @@ const HISTORY_KEY = 'gravix-pulse_history_v1';
 const CUSTOM_API_KEY_STORAGE = 'gravix-pulse_custom_gemini_key_v1';
 const AUTO_TRIGGER_MIGRATION_KEY = 'gravix-pulse_autotrigger_default_v2';
 
-export function generateRoomCode(): string {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+function generateCryptoString(length: number, alphabet: string): string {
+  const cryptoObj = globalThis.crypto;
+  if (!cryptoObj?.getRandomValues) {
+    throw new Error('Secure random generator is unavailable in this environment.');
+  }
+  const charsLen = alphabet.length;
+  const maxUnbiased = Math.floor(0x100000000 / charsLen) * charsLen;
   let out = '';
-  for (let i = 0; i < 6; i += 1) {
-    out += chars[Math.floor(Math.random() * chars.length)];
+  const buf = new Uint32Array(1);
+  while (out.length < length) {
+    cryptoObj.getRandomValues(buf);
+    if (buf[0] < maxUnbiased) {
+      out += alphabet[buf[0] % charsLen];
+    }
   }
   return out;
+}
+
+export function generateRoomCode(): string {
+  // 12+ alphanumeric characters generated via crypto.getRandomValues
+  return generateCryptoString(12, 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789');
+}
+
+export function generateRoomToken(): string {
+  // 32-character secret session token for ?room=...&token=... verification
+  return generateCryptoString(32, 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_');
 }
 
 export const DEFAULT_PROFILE: CopilotProfile = {
@@ -37,6 +56,7 @@ export const DEFAULT_STEALTH_CONFIG: StealthConfig = {
   blurEnabled: true,
   autoTriggerQuestions: true,
   sessionRoomCode: '',
+  sessionRoomToken: '',
 };
 
 export function loadProfile(): CopilotProfile {
@@ -76,9 +96,14 @@ export function loadStealthConfig(): StealthConfig {
   try {
     const raw = localStorage.getItem(STEALTH_KEY);
     const parsed = raw ? (JSON.parse(raw) as Partial<StealthConfig>) : {};
-    const roomCode = parsed.sessionRoomCode && parsed.sessionRoomCode.length >= 4
-      ? parsed.sessionRoomCode
-      : generateRoomCode();
+    const hasStrongRoom =
+      typeof parsed.sessionRoomCode === 'string' &&
+      /^[A-Za-z0-9_-]{12,}$/.test(parsed.sessionRoomCode);
+    const hasStrongToken =
+      typeof parsed.sessionRoomToken === 'string' &&
+      /^[A-Za-z0-9_-]{24,}$/.test(parsed.sessionRoomToken);
+    const roomCode = hasStrongRoom ? parsed.sessionRoomCode! : generateRoomCode();
+    const roomToken = hasStrongToken ? parsed.sessionRoomToken! : generateRoomToken();
     const migrated = localStorage.getItem(AUTO_TRIGGER_MIGRATION_KEY) === '1';
     const config: StealthConfig = {
       ...DEFAULT_STEALTH_CONFIG,
@@ -87,14 +112,19 @@ export function loadStealthConfig(): StealthConfig {
         ? (parsed.autoTriggerQuestions ?? DEFAULT_STEALTH_CONFIG.autoTriggerQuestions)
         : true,
       sessionRoomCode: roomCode,
+      sessionRoomToken: roomToken,
     };
-    if (!raw || !parsed.sessionRoomCode || !migrated) {
+    if (!raw || !hasStrongRoom || !hasStrongToken || !migrated) {
       saveStealthConfig(config);
       localStorage.setItem(AUTO_TRIGGER_MIGRATION_KEY, '1');
     }
     return config;
   } catch {
-    return { ...DEFAULT_STEALTH_CONFIG, sessionRoomCode: generateRoomCode() };
+    return {
+      ...DEFAULT_STEALTH_CONFIG,
+      sessionRoomCode: generateRoomCode(),
+      sessionRoomToken: generateRoomToken(),
+    };
   }
 }
 

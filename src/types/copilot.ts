@@ -74,7 +74,7 @@ export interface AnswerCard {
   prompt: string;
   mode: 'qa' | 'coding' | 'screen-vision';
   markdownContent: string;
-  status: 'streaming' | 'complete' | 'error';
+  status: 'streaming' | 'complete' | 'cancelled' | 'error';
   createdAt: string;
   hasImage?: boolean;
   errorMessage?: string;
@@ -85,6 +85,7 @@ export interface StealthConfig {
   blurEnabled: boolean;
   autoTriggerQuestions: boolean;
   sessionRoomCode: string;
+  sessionRoomToken: string;
 }
 
 export interface RoomPresence {
@@ -94,6 +95,22 @@ export interface RoomPresence {
 }
 
 export type SettingsSection = 'context' | 'history' | 'sync' | 'diagnostics' | 'stealth';
+
+export type RatingRoleTag = 'SDE' | 'Data Analyst' | 'Full-Stack' | 'Student';
+
+export interface CommunityRating {
+  id: string;
+  stars: number;
+  roleTag: RatingRoleTag;
+  comment: string;
+  createdAt: string;
+}
+
+export interface RatingsSummary {
+  averageRating: number;
+  totalCount: number;
+  reviews: CommunityRating[];
+}
 
 export interface GravixElectronBridge {
   isElectron: boolean;
