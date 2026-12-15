@@ -1706,7 +1706,7 @@ export function StealthHudWorkspace({
           left: `${hudPos.x}px`,
           transform: 'none',
           zIndex: 9999,
-          width: 'min(680px, calc(100vw - 16px))',
+          width: 'min(680px, 96vw)',
         }
       : {
           position: 'fixed',
@@ -1714,7 +1714,7 @@ export function StealthHudWorkspace({
           left: '50%',
           transform: 'translateX(-50%)',
           zIndex: 9999,
-          width: 'min(680px, calc(100vw - 16px))',
+          width: 'min(680px, 96vw)',
         };
 
   return (
@@ -1727,12 +1727,12 @@ export function StealthHudWorkspace({
           window.gravixElectron?.setIgnoreMouseEvents(true, { forward: true });
         }
       }}
-      className={`rounded-[16px] border shadow-[0_14px_44px_rgba(0,0,0,0.58)] overflow-hidden transition-[box-shadow,border-color] duration-200 ${
+      className={`max-w-[96vw] rounded-[16px] border shadow-[0_14px_44px_rgba(0,0,0,0.58)] overflow-hidden transition-[box-shadow,border-color] duration-200 ${
         isDraggingHud ? 'border-indigo-400/40 select-none' : 'border-white/10'
       }`}
     >
-      {/* Top Control Strip — Fixed 44px height with strictly the 7 essential controls */}
-      <div className="h-[44px] px-2.5 flex items-center justify-between gap-1.5 select-none">
+      {/* Top Control Strip — Compact single bar on desktop, clean responsive wrap on narrow screens */}
+      <div className="min-h-[44px] px-2 sm:px-2.5 py-1.5 sm:py-0 flex flex-wrap sm:flex-nowrap items-center justify-between gap-1.5 select-none">
         {/* 1. Drag Handle + Gravix Live Status Dot */}
         <div
           onPointerDown={handleGripPointerDown}
@@ -1757,7 +1757,7 @@ export function StealthHudWorkspace({
 
         {/* Center Command Controls (-webkit-app-region: no-drag) */}
         <div className="app-no-drag flex items-center gap-1 min-w-0">
-          {/* Live Session Toggle (activates Alt+S instant capture) */}
+          {/* Live Session Toggle (activates Alt+S instant capture on desktop) */}
           <button
             type="button"
             onClick={toggleLiveMode}
@@ -1766,7 +1766,7 @@ export function StealthHudWorkspace({
                 ? 'Live Mode ON (Alt+S instant screen capture active · Click to end session)'
                 : 'Turn Live Mode ON to enable Alt+S instant screen capture'
             }
-            className={`inline-flex items-center gap-1 h-7 px-2 text-[11px] font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`hidden sm:inline-flex items-center gap-1 h-7 px-2 text-[11px] font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               isLiveSession
                 ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/35'
                 : 'bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white border-white/10'
@@ -1803,7 +1803,7 @@ export function StealthHudWorkspace({
             )}
           </button>
 
-          {/* 3. Optional + Tab Audio Toggle */}
+          {/* 3. Optional + Tab Audio Toggle (Desktop) */}
           <button
             type="button"
             onClick={toggleTabAudio}
@@ -1813,7 +1813,7 @@ export function StealthHudWorkspace({
                 ? 'Direct tab / system audio active (click to stop)'
                 : 'Optional: capture interviewer tab audio directly (falls back to Mic Mode if blocked)'
             }
-            className={`inline-flex items-center gap-1 h-7 px-2 text-[11px] font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer border ${
+            className={`hidden sm:inline-flex items-center gap-1 h-7 px-2 text-[11px] font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer border ${
               tabAudioActive
                 ? 'bg-indigo-500/25 text-indigo-300 border-indigo-400/40'
                 : 'bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white border-white/10'
@@ -1823,7 +1823,7 @@ export function StealthHudWorkspace({
             <span>{tabAudioActive ? 'Tab Audio' : '+ Tab Audio'}</span>
           </button>
 
-          {/* 4. Instant Snap Screen Button */}
+          {/* 4. Instant Snap Screen Button (Desktop) */}
           <button
             type="button"
             onClick={() => void handleCaptureScreenFrame({ allowToggleModal: true })}
@@ -1833,7 +1833,7 @@ export function StealthHudWorkspace({
                 ? 'Instant Capture Armed — click or press Alt+S for <1s capture with zero popups'
                 : 'Capture screen frame (or arm zero-popup Alt+S capture)'
             }
-            className={`inline-flex items-center gap-1 h-7 px-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
+            className={`hidden sm:inline-flex items-center gap-1 h-7 px-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
               screenArmed
                 ? 'bg-emerald-500/15 text-emerald-200 border-emerald-400/35'
                 : snapModalOpen
@@ -1846,12 +1846,12 @@ export function StealthHudWorkspace({
             {screenArmed && <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />}
           </button>
 
-          {/* 5. Ask Button */}
+          {/* 5. Ask Button (Desktop) */}
           <button
             type="button"
             onClick={handleAskButtonClick}
             title="Ask AI or answer transcript question"
-            className={`inline-flex items-center gap-1.5 h-7 px-2.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`hidden sm:inline-flex items-center gap-1.5 h-7 px-2.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               askBarOpen
                 ? 'bg-indigo-600 text-white border border-indigo-400/40'
                 : 'bg-indigo-600/90 hover:bg-indigo-500 text-white border border-indigo-400/30'
@@ -1882,7 +1882,10 @@ export function StealthHudWorkspace({
                 : 'bg-white/5 hover:bg-white/10 text-slate-300 border-white/10'
             }`}
           >
-            <span>
+            <span className="sm:hidden">
+              {roleBadge} · {replyBadge}
+            </span>
+            <span className="hidden sm:inline">
               {roleBadge} · {spokenBadge}→{replyBadge}
             </span>
           </button>
@@ -1897,7 +1900,7 @@ export function StealthHudWorkspace({
                 ? 'Teleprompter Mode ON (18px centered eye-contact auto-scroll · Click to disable)'
                 : 'Enable Smooth Teleprompter Mode (18px centered auto-scroll)'
             }
-            className={`inline-flex items-center justify-center w-7 h-7 rounded-lg border text-xs transition-colors shrink-0 cursor-pointer ${
+            className={`hidden sm:inline-flex items-center justify-center w-7 h-7 rounded-lg border text-xs transition-colors shrink-0 cursor-pointer ${
               teleprompterEnabled
                 ? 'bg-indigo-600/90 text-white border-indigo-400/60 shadow-[0_0_12px_rgba(99,102,241,0.35)]'
                 : 'bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white border-white/10'

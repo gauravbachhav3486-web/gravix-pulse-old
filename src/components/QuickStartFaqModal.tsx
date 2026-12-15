@@ -92,8 +92,8 @@ export function QuickStartFaqModal({
         transform: 'translateX(-50%)',
         zIndex: 9998,
       }}
-      className={`w-[calc(100vw-24px)] ${
-        isElectron ? 'max-w-[680px]' : 'max-w-3xl'
+      className={`w-[calc(100vw-16px)] max-w-[96vw] ${
+        isElectron ? 'sm:max-w-[680px]' : 'sm:max-w-3xl'
       } rounded-[16px] border border-white/10 shadow-[0_18px_50px_rgba(0,0,0,0.72)] overflow-hidden flex flex-col hud-frosted-bar`}
     >
       {/* Modal Header */}
@@ -172,11 +172,19 @@ export function QuickStartFaqModal({
         </div>
 
         {/* Desktop .exe Download & 1-Click Web App Install */}
-        <div className="rounded-xl border border-white/10 bg-black/30 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+        <div className="rounded-xl border border-white/10 bg-black/30 p-3 flex flex-col md:flex-row md:items-center justify-between gap-2.5">
           <div className="space-y-0.5">
-            <div className="text-xs font-semibold text-white">Desktop App &amp; 1-Click Install</div>
+            <div className="text-xs font-semibold text-white">
+              <span className="md:hidden">1-Click Web App Install</span>
+              <span className="hidden md:inline">Desktop App &amp; 1-Click Install</span>
+            </div>
             <p className="text-[11px] text-slate-400">
-              Install as a standalone browser app or download the OS-stealth Windows desktop installer.
+              <span className="md:hidden">
+                Install Gravix-Pulse directly to your home screen or browser app launcher.
+              </span>
+              <span className="hidden md:inline">
+                Install as a standalone browser app or download the OS-stealth Windows desktop installer.
+              </span>
             </p>
           </div>
           <AppInstallButtons compact />
