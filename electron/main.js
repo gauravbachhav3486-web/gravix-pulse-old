@@ -244,7 +244,7 @@ app.whenReady().then(async () => {
   try {
     await ensureBackendServer();
   } catch (err) {
-    console.error('Failed to launch Gravix Pulse backend server:', err);
+    console.error('Failed to launch Gravix-Pulse backend server:', err);
   }
 
   createOverlayWindow();

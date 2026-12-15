@@ -748,7 +748,7 @@ export function DiagnosticsView({ profile, presence }: DiagnosticsViewProps) {
             <div className="text-xs text-slate-500 leading-relaxed">
               {speechApiAvailable
                 ? 'Zero-latency browser speech captions enabled. Tab audio uses Gemini multimodal transcription.'
-                : 'This browser lacks Web Speech API; Gravix Pulse automatically routes mic audio chunks to Gemini transcription.'}
+                : 'This browser lacks Web Speech API; Gravix-Pulse automatically routes mic audio chunks to Gemini transcription.'}
             </div>
           </div>
 

@@ -1,8 +1,24 @@
-import type { AnswerCard, CopilotProfile, FollowUpAction, TranscriptEntry } from '../types/copilot';
-import { loadCustomApiKey } from './storage';
+import type {
+  AnswerCard,
+  CopilotProfile,
+  FitAnalysisResult,
+  FollowUpAction,
+  TranscriptEntry,
+} from '../types/copilot';
+import { loadCustomApiKey, loadProfile } from './storage';
 
-function buildApiHeaders(): Record<string, string> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+function buildApiHeaders(profileOverride?: Partial<CopilotProfile>): Record<string, string> {
+  const saved = loadProfile();
+  const aiProvider = profileOverride?.aiProvider ?? saved.aiProvider ?? 'gemini';
+  const ollamaUrl = (profileOverride?.ollamaBaseUrl ?? saved.ollamaBaseUrl ?? 'http://localhost:11434').trim();
+  const ollamaModel = (profileOverride?.ollamaModel ?? saved.ollamaModel ?? 'qwen2.5-coder:7b').trim();
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'x-ai-provider': aiProvider === 'ollama' ? 'ollama' : 'gemini',
+    'x-ollama-url': ollamaUrl || 'http://localhost:11434',
+    'x-ollama-model': ollamaModel || 'qwen2.5-coder:7b',
+  };
   const customKey = loadCustomApiKey().trim();
   if (customKey) {
     headers['x-gemini-api-key'] = customKey;
@@ -89,7 +105,7 @@ export async function streamAnswer(
 ): Promise<void> {
   const response = await fetch('/api/ai/answer', {
     method: 'POST',
-    headers: buildApiHeaders(),
+    headers: buildApiHeaders(params.profile),
     body: JSON.stringify({
       question: params.question,
       transcriptContext: params.transcriptContext,
@@ -169,6 +185,72 @@ export async function transcribeAudioChunk(
     throw new Error(data.error || 'Transcription failed');
   }
   return data.text || '';
+}
+
+export async function analyzeResumeVsJdFit(params: {
+  resumeSummary: string;
+  jobDescription: string;
+  targetRoleCategory: CopilotProfile['targetRoleCategory'];
+  targetRole?: string;
+  company?: string;
+  preferredLanguage?: CopilotProfile['preferredLanguage'];
+  responseLanguage?: CopilotProfile['responseLanguage'];
+  aiProvider?: CopilotProfile['aiProvider'];
+  ollamaBaseUrl?: string;
+  ollamaModel?: string;
+}): Promise<FitAnalysisResult> {
+  const response = await fetch('/api/ai/analyze-fit', {
+    method: 'POST',
+    headers: buildApiHeaders(params),
+    body: JSON.stringify(params),
+  });
+
+  const data = (await response.json()) as {
+    ok?: boolean;
+    analysis?: FitAnalysisResult;
+    error?: string;
+  };
+
+  if (!response.ok || !data.analysis) {
+    throw new Error(data.error || 'Could not analyze Resume vs. Job Description fit.');
+  }
+
+  return data.analysis;
+}
+
+export async function fetchOllamaInstalledModels(baseUrl: string): Promise<string[]> {
+  const cleanUrl = (baseUrl.trim() || 'http://localhost:11434').replace(/\/+$/, '');
+
+  const extractModelNames = (payload: { models?: Array<{ name?: string; model?: string }> }): string[] => {
+    if (!Array.isArray(payload.models)) return [];
+    const names = payload.models
+      .map((m) => (m.name || m.model || '').trim())
+      .filter(Boolean);
+    return Array.from(new Set(names));
+  };
+
+  try {
+    const directRes = await fetch(`${cleanUrl}/api/tags`, { method: 'GET' });
+    if (directRes.ok) {
+      const json = (await directRes.json()) as { models?: Array<{ name?: string; model?: string }> };
+      return extractModelNames(json);
+    }
+  } catch {
+    // Fallback to backend proxy if browser CORS or Mixed Content blocks direct localhost call
+  }
+
+  const proxyRes = await fetch(`/api/ollama/tags?baseUrl=${encodeURIComponent(cleanUrl)}`);
+  const proxyData = (await proxyRes.json()) as {
+    models?: string[];
+    error?: string;
+  };
+  if (!proxyRes.ok) {
+    throw new Error(
+      proxyData.error ||
+        `Could not connect to Ollama at ${cleanUrl}. Ensure Ollama is running ("ollama serve").`
+    );
+  }
+  return Array.isArray(proxyData.models) ? proxyData.models : [];
 }
 
 function extractFallbackTechnicalTerms(answers: AnswerCard[], transcript: TranscriptEntry[]): string {
@@ -253,7 +335,7 @@ export async function exportSessionNotesMarkdown(params: {
       : '_No live audio transcript lines recorded in this session._';
 
   const markdown = [
-    '# Gravix Pulse — Interview Session Notes',
+    '# Gravix-Pulse — Interview Session Notes',
     '',
     `- **Date:** ${now.toLocaleString()}`,
     `- **Target Role:** ${profile.targetRole} (\`${profile.targetRoleCategory}\`)`,

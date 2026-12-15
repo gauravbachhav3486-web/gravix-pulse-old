@@ -14,6 +14,8 @@ import {
   MessageSquare,
   Mic,
   MicOff,
+  Pause,
+  Play,
   Send,
   Settings,
   Sparkles,
@@ -41,7 +43,14 @@ import {
   streamScreenAnalysis,
   transcribeAudioChunk,
 } from '../utils/aiStream';
-import type { HudPosition } from '../utils/storage';
+import {
+  type HudPosition,
+  loadTeleprompterEnabled,
+  loadTeleprompterSpeed,
+  saveTeleprompterEnabled,
+  saveTeleprompterSpeed,
+  type TeleprompterSpeed,
+} from '../utils/storage';
 import { MarkdownRenderer } from './MarkdownRenderer';
 
 interface StealthHudWorkspaceProps {
@@ -52,8 +61,11 @@ interface StealthHudWorkspaceProps {
   answers: AnswerCard[];
   pendingPastedImage: string | null;
   settingsOpen: boolean;
+  helpOpen: boolean;
   onToggleSettings: () => void;
   onCloseSettings: () => void;
+  onToggleHelp: () => void;
+  onCloseHelp: () => void;
   onUpdateProfile: (next: CopilotProfile) => void;
   onClearPendingPastedImage: () => void;
   onUpdateStealth: (patch: Partial<StealthConfig>) => void;
@@ -179,8 +191,11 @@ export function StealthHudWorkspace({
   answers,
   pendingPastedImage,
   settingsOpen,
+  helpOpen,
   onToggleSettings,
   onCloseSettings,
+  onToggleHelp,
+  onCloseHelp,
   onUpdateProfile,
   onClearPendingPastedImage,
   onUpdateStealth,
@@ -212,6 +227,14 @@ export function StealthHudWorkspace({
 
   const [promptInput, setPromptInput] = useState('');
   const [answerMode, setAnswerMode] = useState<'qa' | 'coding'>('coding');
+  const [teleprompterEnabled, setTeleprompterEnabled] = useState<boolean>(() =>
+    loadTeleprompterEnabled()
+  );
+  const [teleprompterSpeed, setTeleprompterSpeed] = useState<TeleprompterSpeed>(() =>
+    loadTeleprompterSpeed()
+  );
+  const [teleprompterPaused, setTeleprompterPaused] = useState(false);
+  const [teleprompterHoverPaused, setTeleprompterHoverPaused] = useState(false);
   const [toast, setToast] = useState<{ id: number; kind: 'info' | 'error'; message: string } | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [pastedPreview, setPastedPreview] = useState<string | null>(null);
@@ -247,6 +270,8 @@ export function StealthHudWorkspace({
   const snapDropzoneRef = useRef<HTMLDivElement | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const hudRef = useRef<HTMLDivElement | null>(null);
+  const answerScrollRef = useRef<HTMLDivElement | null>(null);
+  const scrollCarryRef = useRef(0);
   const promptInputRef = useRef(promptInput);
   promptInputRef.current = promptInput;
   const [isDraggingHud, setIsDraggingHud] = useState(false);
@@ -433,6 +458,7 @@ export function StealthHudWorkspace({
       clearSilenceAutoTrigger(true);
       setToast(null);
       onCloseSettings();
+      onCloseHelp();
       setRoleQuickOpen(false);
       setActiveAnswerIndex(0);
       setAnswerDrawerOpen(true);
@@ -482,6 +508,7 @@ export function StealthHudWorkspace({
       buildTranscriptContext,
       clearSilenceAutoTrigger,
       onAppendAnswerChunk,
+      onCloseHelp,
       onCloseSettings,
       onCompleteAnswer,
       onStartAnswer,
@@ -496,6 +523,7 @@ export function StealthHudWorkspace({
     clearSilenceAutoTrigger(true);
     setToast(null);
     onCloseSettings();
+    onCloseHelp();
     setRoleQuickOpen(false);
     setAskBarOpen(false);
     setSnapModalOpen(false);
@@ -542,6 +570,7 @@ export function StealthHudWorkspace({
     buildTranscriptContext,
     clearSilenceAutoTrigger,
     onAppendAnswerChunk,
+    onCloseHelp,
     onCloseSettings,
     onCompleteAnswer,
     onStartAnswer,
@@ -553,6 +582,7 @@ export function StealthHudWorkspace({
     async (dataUrl: string, customPrompt?: string) => {
       setToast(null);
       onCloseSettings();
+      onCloseHelp();
       setRoleQuickOpen(false);
       setAskBarOpen(false);
       setSnapModalOpen(false);
@@ -601,6 +631,7 @@ export function StealthHudWorkspace({
     [
       buildTranscriptContext,
       onAppendAnswerChunk,
+      onCloseHelp,
       onCloseSettings,
       onCompleteAnswer,
       onStartAnswer,
@@ -662,11 +693,12 @@ export function StealthHudWorkspace({
 
   const openSnapDropzoneModal = useCallback(() => {
     onCloseSettings();
+    onCloseHelp();
     setRoleQuickOpen(false);
     setAskBarOpen(false);
     setSnapModalOpen(true);
     window.setTimeout(() => snapDropzoneRef.current?.focus(), 40);
-  }, [onCloseSettings]);
+  }, [onCloseHelp, onCloseSettings]);
 
   const handleManualClipboardRead = useCallback(async () => {
     const clipboardDataUrl = await readImageFromClipboard();
@@ -699,6 +731,11 @@ export function StealthHudWorkspace({
     if (settingsEl) {
       settingsEl.style.visibility = hidden ? 'hidden' : 'visible';
       settingsEl.style.opacity = hidden ? '0' : '1';
+    }
+    const helpEl = document.getElementById('gravix-help-modal');
+    if (helpEl) {
+      helpEl.style.visibility = hidden ? 'hidden' : 'visible';
+      helpEl.style.opacity = hidden ? '0' : '1';
     }
   }, []);
 
@@ -1413,6 +1450,48 @@ export function StealthHudWorkspace({
     });
   }, [analyzeImageBase64, isElectron]);
 
+  // Robust global hotkeys with { capture: true }
+  useEffect(() => {
+    const handleGlobalHotkeys = (e: KeyboardEvent) => {
+      const isCtrlOrCmd = e.ctrlKey || e.metaKey;
+
+      // Ctrl+Shift+H or double Esc for Panic Camouflage
+      if (isCtrlOrCmd && e.shiftKey && e.key.toLowerCase() === 'h') {
+        e.preventDefault();
+        if (window.gravixElectron?.isElectron) {
+          window.gravixElectron.hideWindow();
+        }
+        return;
+      }
+
+      // Alt+S for instant screen capture
+      if (e.altKey && !isCtrlOrCmd && !e.shiftKey && e.code === 'KeyS') {
+        e.preventDefault();
+        void handleCaptureScreenFrame();
+        return;
+      }
+
+      // Ctrl + Enter or Alt + A for immediate answer generation
+      if ((isCtrlOrCmd && e.key === 'Enter') || (e.altKey && !isCtrlOrCmd && e.code === 'KeyA')) {
+        e.preventDefault();
+        const interviewerLines = transcriptRef.current.filter((t) => t.speaker === 'interviewer');
+        const targetText =
+          promptInputRef.current.trim() ||
+          interviewerLines[interviewerLines.length - 1]?.text ||
+          transcriptRef.current[transcriptRef.current.length - 1]?.text ||
+          'Answer the interviewer’s latest question.';
+        if (promptInputRef.current.trim()) {
+          setPromptInput('');
+        }
+        void triggerAnswer(targetText);
+        return;
+      }
+    };
+
+    window.addEventListener('keydown', handleGlobalHotkeys, { capture: true });
+    return () => window.removeEventListener('keydown', handleGlobalHotkeys, { capture: true });
+  }, [handleCaptureScreenFrame, triggerAnswer]);
+
   // Bind Alt+S instant screen capture ONLY when Live Mode / active session is ON
   useEffect(() => {
     if (!isLiveSession) return;
@@ -1488,6 +1567,7 @@ export function StealthHudWorkspace({
 
   const handleAskButtonClick = () => {
     onCloseSettings();
+    onCloseHelp();
     setRoleQuickOpen(false);
     setSnapModalOpen(false);
     const nextOpen = !askBarOpen;
@@ -1499,6 +1579,7 @@ export function StealthHudWorkspace({
 
   const handleRolePillClick = () => {
     onCloseSettings();
+    onCloseHelp();
     setAskBarOpen(false);
     setSnapModalOpen(false);
     setRoleQuickOpen((prev) => !prev);
@@ -1512,6 +1593,78 @@ export function StealthHudWorkspace({
     QUICK_SPOKEN_OPTIONS.find((s) => s.value === profile.spokenLanguage)?.short ?? 'Auto';
 
   const activeCard = answers[activeAnswerIndex] ?? answers[0];
+  const activeCardId = activeCard?.id ?? null;
+
+  const toggleTeleprompter = () => {
+    setTeleprompterEnabled((prev) => {
+      const next = !prev;
+      saveTeleprompterEnabled(next);
+      setTeleprompterPaused(false);
+      scrollCarryRef.current = 0;
+      return next;
+    });
+  };
+
+  const handleSelectTeleprompterSpeed = (speed: TeleprompterSpeed) => {
+    setTeleprompterSpeed(speed);
+    saveTeleprompterSpeed(speed);
+  };
+
+  // Reset scroll to top when switching to a newly generated or selected answer
+  useEffect(() => {
+    scrollCarryRef.current = 0;
+    if (answerScrollRef.current) {
+      answerScrollRef.current.scrollTop = 0;
+    }
+    setTeleprompterPaused(false);
+  }, [activeCardId]);
+
+  // Smooth Teleprompter Auto-Scroll Engine (pauses automatically on hover or manual Pause)
+  useEffect(() => {
+    if (
+      !answerDrawerOpen ||
+      !teleprompterEnabled ||
+      teleprompterPaused ||
+      teleprompterHoverPaused ||
+      !activeCardId
+    ) {
+      return;
+    }
+
+    const pxPerSec = teleprompterSpeed === 2 ? 54 : teleprompterSpeed === 1.5 ? 36 : 22;
+    let rafId = 0;
+    let lastTs = performance.now();
+
+    const tick = (now: number) => {
+      const dtMs = Math.min(80, Math.max(0, now - lastTs));
+      lastTs = now;
+
+      const el = answerScrollRef.current;
+      if (el && el.scrollHeight > el.clientHeight + 2) {
+        const maxTop = el.scrollHeight - el.clientHeight;
+        if (el.scrollTop < maxTop) {
+          scrollCarryRef.current += (pxPerSec * dtMs) / 1000;
+          if (scrollCarryRef.current >= 1) {
+            const step = Math.floor(scrollCarryRef.current);
+            scrollCarryRef.current -= step;
+            el.scrollTop = Math.min(maxTop, el.scrollTop + step);
+          }
+        }
+      }
+
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [
+    activeCardId,
+    answerDrawerOpen,
+    teleprompterEnabled,
+    teleprompterHoverPaused,
+    teleprompterPaused,
+    teleprompterSpeed,
+  ]);
   const liveTranscriptVisible = (micActive || tabAudioActive) && (Boolean(micInterim) || transcript.length > 0) && !askBarOpen;
   const liveArmPromptVisible =
     isLiveSession &&
@@ -1527,6 +1680,7 @@ export function StealthHudWorkspace({
     askBarOpen ||
     roleQuickOpen ||
     settingsOpen ||
+    helpOpen ||
     liveTranscriptVisible ||
     snapModalOpen ||
     liveArmPromptVisible;
@@ -1569,7 +1723,7 @@ export function StealthHudWorkspace({
       style={{ ...frostedSurfaceStyle, ...hudPositionStyle }}
       onMouseEnter={() => window.gravixElectron?.setIgnoreMouseEvents(false)}
       onMouseLeave={() => {
-        if (!settingsOpen && !anyDrawerOpen) {
+        if (!settingsOpen && !helpOpen && !anyDrawerOpen) {
           window.gravixElectron?.setIgnoreMouseEvents(true, { forward: true });
         }
       }}
@@ -1597,7 +1751,7 @@ export function StealthHudWorkspace({
           <GripVertical className="w-3.5 h-3.5 text-slate-500" />
           <span className={`w-2 h-2 rounded-full shrink-0 ${statusDotColor}`} />
           <span className="text-xs font-semibold tracking-tight text-white whitespace-nowrap">
-            Gravix
+            Gravix-Pulse
           </span>
         </div>
 
@@ -1735,9 +1889,29 @@ export function StealthHudWorkspace({
 
           <button
             type="button"
+            onClick={toggleTeleprompter}
+            aria-label="Toggle Smooth Teleprompter Mode"
+            aria-pressed={teleprompterEnabled}
+            title={
+              teleprompterEnabled
+                ? 'Teleprompter Mode ON (18px centered eye-contact auto-scroll · Click to disable)'
+                : 'Enable Smooth Teleprompter Mode (18px centered auto-scroll)'
+            }
+            className={`inline-flex items-center justify-center w-7 h-7 rounded-lg border text-xs transition-colors shrink-0 cursor-pointer ${
+              teleprompterEnabled
+                ? 'bg-indigo-600/90 text-white border-indigo-400/60 shadow-[0_0_12px_rgba(99,102,241,0.35)]'
+                : 'bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white border-white/10'
+            }`}
+          >
+            <span aria-hidden="true">📜</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => {
               setRoleQuickOpen(false);
               setSnapModalOpen(false);
+              onCloseHelp();
               onToggleSettings();
             }}
             aria-label="Open Settings and Diagnostics"
@@ -1749,6 +1923,25 @@ export function StealthHudWorkspace({
             }`}
           >
             <Settings className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setRoleQuickOpen(false);
+              setSnapModalOpen(false);
+              onCloseSettings();
+              onToggleHelp();
+            }}
+            aria-label="Quick Start and FAQ"
+            title="Quick Start & FAQ"
+            className={`inline-flex items-center justify-center w-7 h-7 rounded-lg border text-xs font-semibold transition-colors shrink-0 cursor-pointer ${
+              helpOpen
+                ? 'bg-indigo-600 text-white border-indigo-400/50'
+                : 'bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white border-white/10'
+            }`}
+          >
+            <span>?</span>
           </button>
         </div>
       </div>
@@ -2238,7 +2431,74 @@ export function StealthHudWorkspace({
             </div>
           </div>
 
-          <div className="max-h-[260px] overflow-y-auto px-3.5 py-2.5 space-y-2.5">
+          {teleprompterEnabled && (
+            <div className="px-3.5 py-1.5 border-b border-white/10 bg-indigo-950/35 flex items-center justify-between gap-2 text-[11px]">
+              <div className="flex items-center gap-2 text-indigo-200">
+                <span className="font-medium">📜 Teleprompter</span>
+                {teleprompterHoverPaused && !teleprompterPaused && (
+                  <span className="text-amber-300 text-[10px]">· Paused on hover</span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <div
+                  role="group"
+                  aria-label="Teleprompter scroll speed"
+                  className="inline-flex items-center rounded-md bg-black/40 border border-white/10 p-0.5"
+                >
+                  {([1, 1.5, 2] as TeleprompterSpeed[]).map((speed) => (
+                    <button
+                      key={speed}
+                      type="button"
+                      onClick={() => handleSelectTeleprompterSpeed(speed)}
+                      className={`px-2 py-0.5 rounded text-[11px] font-mono transition-colors cursor-pointer ${
+                        teleprompterSpeed === speed
+                          ? 'bg-indigo-600 text-white'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      {speed}x
+                    </button>
+                  ))}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setTeleprompterPaused((prev) => !prev)}
+                  className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md border text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                    teleprompterPaused
+                      ? 'bg-emerald-600/25 text-emerald-200 border-emerald-400/35 hover:bg-emerald-600/35'
+                      : 'bg-white/5 text-slate-200 border-white/10 hover:bg-white/10'
+                  }`}
+                >
+                  {teleprompterPaused ? (
+                    <>
+                      <Play className="w-3 h-3" />
+                      <span>Resume</span>
+                    </>
+                  ) : (
+                    <>
+                      <Pause className="w-3 h-3" />
+                      <span>Pause</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div
+            ref={answerScrollRef}
+            onMouseEnter={() => {
+              if (teleprompterEnabled) setTeleprompterHoverPaused(true);
+            }}
+            onMouseLeave={() => {
+              if (teleprompterHoverPaused) setTeleprompterHoverPaused(false);
+            }}
+            className={`${
+              teleprompterEnabled ? 'max-h-[320px] py-4 px-5' : 'max-h-[260px] px-3.5 py-2.5'
+            } overflow-y-auto space-y-2.5`}
+          >
             {activeCard.status === 'streaming' && !activeCard.markdownContent && (
               <div className="space-y-2 py-1">
                 <div className="h-3 w-3/4 rounded bg-slate-800/70" />
@@ -2250,7 +2510,11 @@ export function StealthHudWorkspace({
               <div className="text-xs text-red-300">{activeCard.errorMessage}</div>
             )}
 
-            <MarkdownRenderer content={activeCard.markdownContent} compact />
+            <MarkdownRenderer
+              content={activeCard.markdownContent}
+              compact={!teleprompterEnabled}
+              teleprompter={teleprompterEnabled}
+            />
 
             {activeCard.status === 'complete' && (
               <div className="pt-2 border-t border-white/10 flex flex-wrap items-center gap-1.5">

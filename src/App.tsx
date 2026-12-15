@@ -5,6 +5,7 @@ import { CompanionMobileView } from './components/CompanionMobileView';
 import { ContextSetupView } from './components/ContextSetupView';
 import { DiagnosticsView } from './components/DiagnosticsView';
 import { PhoneSyncView } from './components/PhoneSyncView';
+import { QuickStartFaqModal } from './components/QuickStartFaqModal';
 import { SessionHistoryView } from './components/SessionHistoryView';
 import { StealthGuideView } from './components/StealthGuideView';
 import { StealthHudWorkspace } from './components/StealthHudWorkspace';
@@ -64,6 +65,13 @@ function DesktopApp() {
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('context');
+  const [helpOpen, setHelpOpen] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('gravix_pulse_onboarded') !== 'true';
+    } catch {
+      return false;
+    }
+  });
   const [isCamouflaged, setIsCamouflaged] = useState(false);
 
   const [profile, setProfile] = useState<CopilotProfile>(() => loadProfile());
@@ -93,7 +101,7 @@ function DesktopApp() {
   useEffect(() => {
     document.title = isCamouflaged
       ? 'Array.prototype.reduce() - JavaScript | MDN'
-      : 'Gravix Pulse — Stealth AI Interview & Coding Copilot';
+      : 'Gravix-Pulse — Stealth AI Interview & Coding Copilot';
   }, [isCamouflaged]);
 
   // Global panic hide hotkeys: Ctrl+Shift+H or double-tap Esc
@@ -167,6 +175,7 @@ function DesktopApp() {
           setPendingPastedImage(dataUrl);
           setIsCamouflaged(false);
           setSettingsOpen(false);
+          setHelpOpen(false);
         }
       };
       reader.readAsDataURL(imageFile);
@@ -259,6 +268,26 @@ function DesktopApp() {
   const handleRegenerateRoom = () => {
     handleUpdateStealth({ sessionRoomCode: generateRoomCode() });
   };
+
+  const handleDismissHelp = useCallback(() => {
+    try {
+      localStorage.setItem('gravix_pulse_onboarded', 'true');
+    } catch {
+      // Ignore storage quota errors
+    }
+    setHelpOpen(false);
+  }, []);
+
+  const handleOpenSettingsFromHelp = useCallback(() => {
+    try {
+      localStorage.setItem('gravix_pulse_onboarded', 'true');
+    } catch {
+      // Ignore storage quota errors
+    }
+    setHelpOpen(false);
+    setSettingsSection('context');
+    setSettingsOpen(true);
+  }, []);
 
   const handleChangeHudPos = useCallback((next: HudPosition | null) => {
     setHudPos(next);
@@ -388,8 +417,11 @@ function DesktopApp() {
         answers={answers}
         pendingPastedImage={pendingPastedImage}
         settingsOpen={settingsOpen}
+        helpOpen={helpOpen}
         onToggleSettings={() => setSettingsOpen((prev) => !prev)}
         onCloseSettings={() => setSettingsOpen(false)}
+        onToggleHelp={() => setHelpOpen((prev) => !prev)}
+        onCloseHelp={() => setHelpOpen(false)}
         onUpdateProfile={handleUpdateProfile}
         onClearPendingPastedImage={() => setPendingPastedImage(null)}
         onUpdateStealth={handleUpdateStealth}
@@ -552,6 +584,20 @@ function DesktopApp() {
             {settingsSection === 'stealth' && <StealthGuideView />}
           </div>
         </section>
+      )}
+
+      {/* Quick Start & Searchable 7-Question FAQ Modal */}
+      {helpOpen && !settingsOpen && (
+        <QuickStartFaqModal
+          isElectron={isElectron}
+          topOffsetPx={
+            isElectron
+              ? 54
+              : Math.min(Math.max(56, (hudPos?.y ?? 4) + 54), Math.max(56, window.innerHeight - 360))
+          }
+          onDismiss={handleDismissHelp}
+          onOpenSettings={handleOpenSettingsFromHelp}
+        />
       )}
 
       {/* Browser Fallback Floating Mini-HUD Drawer (when Document PiP is unavailable) */}

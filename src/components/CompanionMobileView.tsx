@@ -18,7 +18,7 @@ export function CompanionMobileView({ roomCode, mode }: CompanionMobileViewProps
   const wsRef = useRef<WebSocket | null>(null);
 
   useEffect(() => {
-    document.title = mode === 'mini-hud' ? 'Gravix Pulse Mini HUD' : `Gravix Pulse Phone · ${roomCode}`;
+    document.title = mode === 'mini-hud' ? 'Gravix-Pulse Mini HUD' : `Gravix-Pulse Phone · ${roomCode}`;
     let reconnectTimer: number | null = null;
     let isUnmounted = false;
 
@@ -152,7 +152,7 @@ export function CompanionMobileView({ roomCode, mode }: CompanionMobileViewProps
       {/* Compact Header */}
       <header className="px-4 py-3 border-b border-slate-800/90 bg-[#0D1118]/95 backdrop-blur-md flex items-center justify-between gap-3 sticky top-0 z-20">
         <div className="flex items-center gap-2.5 min-w-0">
-          <span className="text-sm font-semibold text-white whitespace-nowrap">Gravix Pulse</span>
+          <span className="text-sm font-semibold text-white whitespace-nowrap">Gravix-Pulse</span>
           <span className="text-xs text-slate-500 font-mono tabular-nums truncate">
             {roomCode} · {desktopCount > 0 ? 'Desktop Linked' : 'Waiting for Desktop'}
           </span>

@@ -1,5 +1,5 @@
 {
-  "name": "VeilCue",
+  "name": "Gravix-Pulse",
   "description": "Cross-browser stealth AI interview and coding copilot with live audio, screen analysis, and phone companion sync.",
   "requestFramePermissions": ["microphone"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]

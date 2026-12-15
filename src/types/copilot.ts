@@ -26,6 +26,8 @@ export type ResponseLanguage = 'English' | 'Hinglish' | 'Marathi';
 
 export type FollowUpAction = 'shorter' | 'step_by_step' | 'edge_cases' | 'code_only';
 
+export type AiProvider = 'gemini' | 'ollama';
+
 export interface CopilotProfile {
   targetRoleCategory: RoleCategory;
   targetRole: string;
@@ -35,7 +37,28 @@ export interface CopilotProfile {
   spokenLanguage: SpokenLanguage;
   responseLanguage: ResponseLanguage;
   resumeSummary: string;
+  jobDescription: string;
   referenceDocs: string;
+  aiProvider: AiProvider;
+  ollamaBaseUrl: string;
+  ollamaModel: string;
+}
+
+export interface FitAnalysisGap {
+  area: string;
+  probeReason: string;
+}
+
+export interface FitPredictedQuestion {
+  question: string;
+  readyAnswer: string;
+}
+
+export interface FitAnalysisResult {
+  matchScore: number;
+  scoreSummary: string;
+  skillGaps: FitAnalysisGap[];
+  predictedQuestions: FitPredictedQuestion[];
 }
 
 export interface TranscriptEntry {

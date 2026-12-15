@@ -1,10 +1,10 @@
-import type { AnswerCard, CopilotProfile, StealthConfig } from '../types/copilot';
+import type { AnswerCard, CopilotProfile, FitAnalysisResult, StealthConfig } from '../types/copilot';
 
-const PROFILE_KEY = 'veilcue_profile_v1';
-const STEALTH_KEY = 'veilcue_stealth_v1';
-const HISTORY_KEY = 'veilcue_history_v1';
-const CUSTOM_API_KEY_STORAGE = 'gravix_pulse_custom_gemini_key_v1';
-const AUTO_TRIGGER_MIGRATION_KEY = 'gravix_autotrigger_default_v2';
+const PROFILE_KEY = 'gravix-pulse_profile_v1';
+const STEALTH_KEY = 'gravix-pulse_stealth_v1';
+const HISTORY_KEY = 'gravix-pulse_history_v1';
+const CUSTOM_API_KEY_STORAGE = 'gravix-pulse_custom_gemini_key_v1';
+const AUTO_TRIGGER_MIGRATION_KEY = 'gravix-pulse_autotrigger_default_v2';
 
 export function generateRoomCode(): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -25,7 +25,11 @@ export const DEFAULT_PROFILE: CopilotProfile = {
   responseLanguage: 'English',
   resumeSummary:
     '5+ years building distributed web applications and algorithmic systems with React, TypeScript, Python, Node.js, PostgreSQL, and Redis. Led latency optimization cutting p95 API latency by 42%.',
+  jobDescription: '',
   referenceDocs: '',
+  aiProvider: 'gemini',
+  ollamaBaseUrl: 'http://localhost:11434',
+  ollamaModel: 'qwen2.5-coder:7b',
 };
 
 export const DEFAULT_STEALTH_CONFIG: StealthConfig = {
@@ -49,6 +53,9 @@ export function loadProfile(): CopilotProfile {
     return {
       ...DEFAULT_PROFILE,
       ...parsed,
+      aiProvider: parsed.aiProvider === 'ollama' ? 'ollama' : 'gemini',
+      ollamaBaseUrl: parsed.ollamaBaseUrl?.trim() || DEFAULT_PROFILE.ollamaBaseUrl,
+      ollamaModel: parsed.ollamaModel?.trim() || DEFAULT_PROFILE.ollamaModel,
       preferredLanguage:
         (normalizedLang as CopilotProfile['preferredLanguage']) || DEFAULT_PROFILE.preferredLanguage,
     };
@@ -180,6 +187,82 @@ export function saveHudPosition(pos: HudPosition): void {
 export function clearHudPosition(): void {
   try {
     localStorage.removeItem(HUD_POSITION_STORAGE);
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+const FIT_ANALYSIS_STORAGE = 'gravix-pulse_fit_analysis_v1';
+
+export function loadLastFitAnalysis(): FitAnalysisResult | null {
+  try {
+    const raw = localStorage.getItem(FIT_ANALYSIS_STORAGE);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<FitAnalysisResult>;
+    if (
+      typeof parsed.matchScore === 'number' &&
+      Array.isArray(parsed.skillGaps) &&
+      Array.isArray(parsed.predictedQuestions)
+    ) {
+      return {
+        matchScore: parsed.matchScore,
+        scoreSummary: typeof parsed.scoreSummary === 'string' ? parsed.scoreSummary : '',
+        skillGaps: parsed.skillGaps,
+        predictedQuestions: parsed.predictedQuestions,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveLastFitAnalysis(result: FitAnalysisResult | null): void {
+  try {
+    if (!result) {
+      localStorage.removeItem(FIT_ANALYSIS_STORAGE);
+      return;
+    }
+    localStorage.setItem(FIT_ANALYSIS_STORAGE, JSON.stringify(result));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export type TeleprompterSpeed = 1 | 1.5 | 2;
+
+const TELEPROMPTER_ENABLED_KEY = 'gravix-pulse_teleprompter_enabled_v1';
+const TELEPROMPTER_SPEED_KEY = 'gravix-pulse_teleprompter_speed_v1';
+
+export function loadTeleprompterEnabled(): boolean {
+  try {
+    return localStorage.getItem(TELEPROMPTER_ENABLED_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export function saveTeleprompterEnabled(enabled: boolean): void {
+  try {
+    localStorage.setItem(TELEPROMPTER_ENABLED_KEY, enabled ? 'true' : 'false');
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function loadTeleprompterSpeed(): TeleprompterSpeed {
+  try {
+    const raw = Number(localStorage.getItem(TELEPROMPTER_SPEED_KEY));
+    if (raw === 1 || raw === 1.5 || raw === 2) return raw;
+    return 1;
+  } catch {
+    return 1;
+  }
+}
+
+export function saveTeleprompterSpeed(speed: TeleprompterSpeed): void {
+  try {
+    localStorage.setItem(TELEPROMPTER_SPEED_KEY, String(speed));
   } catch {
     // Ignore storage quota errors
   }

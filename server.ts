@@ -5,7 +5,7 @@ import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, Type } from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -14,29 +14,206 @@ const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === 'production';
 const ACTIVE_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 
-// Shared default Gemini client initialized at module scope
-const defaultAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
-  },
-});
+const MISSING_API_KEY_ERROR =
+  'Missing Gemini API Key. Please open Settings (⚙️) and paste your free Google AI Studio API key.';
+
+class MissingApiKeyError extends Error {
+  constructor() {
+    super(MISSING_API_KEY_ERROR);
+    this.name = 'MissingApiKeyError';
+  }
+}
+
+function resolveGeminiApiKey(req: express.Request): {
+  apiKey: string;
+  keySource: 'custom-header' | 'server-env' | 'none';
+} {
+  const headerVal = req.headers['x-gemini-api-key'];
+  const customKey = (Array.isArray(headerVal) ? headerVal[0] : headerVal)?.trim();
+  if (customKey) {
+    return { apiKey: customKey, keySource: 'custom-header' };
+  }
+  const envKey = (process.env.GEMINI_API_KEY || process.env.API_KEY || '').trim();
+  if (envKey) {
+    return { apiKey: envKey, keySource: 'server-env' };
+  }
+  return { apiKey: '', keySource: 'none' };
+}
 
 function getGeminiClient(req: express.Request): GoogleGenAI {
-  const customKey = req.header('x-gemini-api-key')?.trim();
-  if (customKey) {
-    return new GoogleGenAI({
-      apiKey: customKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
+  const { apiKey } = resolveGeminiApiKey(req);
+  if (!apiKey) {
+    throw new MissingApiKeyError();
   }
-  return defaultAi;
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+const DEFAULT_OLLAMA_URL = 'http://localhost:11434';
+const DEFAULT_OLLAMA_MODEL = 'qwen2.5-coder:7b';
+
+function parseSafeOllamaBaseUrl(rawUrl?: string): string {
+  const candidate = (rawUrl ?? '').trim() || DEFAULT_OLLAMA_URL;
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error('Invalid Ollama Base URL. Example: http://localhost:11434');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Ollama Base URL must use http:// or https://.');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host === '169.254.169.254' || host === 'metadata.google.internal') {
+    throw new Error('Disallowed Ollama host address.');
+  }
+  return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
+}
+
+function getHeaderString(req: express.Request, name: string): string {
+  const val = req.headers[name.toLowerCase()];
+  return (Array.isArray(val) ? val[0] : val ?? '').trim();
+}
+
+function resolveAiProviderConfig(
+  req: express.Request,
+  bodyProfile?: ProfilePayload,
+  bodyFallback?: { aiProvider?: string; ollamaBaseUrl?: string; ollamaModel?: string }
+): {
+  provider: 'gemini' | 'ollama';
+  ollamaUrl: string;
+  ollamaModel: string;
+} {
+  const headerProvider = getHeaderString(req, 'x-ai-provider').toLowerCase();
+  const rawProvider = (
+    headerProvider ||
+    bodyFallback?.aiProvider ||
+    bodyProfile?.aiProvider ||
+    'gemini'
+  )
+    .trim()
+    .toLowerCase();
+
+  const provider: 'gemini' | 'ollama' = rawProvider === 'ollama' ? 'ollama' : 'gemini';
+  const rawOllamaUrl =
+    getHeaderString(req, 'x-ollama-url') ||
+    bodyFallback?.ollamaBaseUrl ||
+    bodyProfile?.ollamaBaseUrl ||
+    DEFAULT_OLLAMA_URL;
+  const rawOllamaModel =
+    getHeaderString(req, 'x-ollama-model') ||
+    bodyFallback?.ollamaModel ||
+    bodyProfile?.ollamaModel ||
+    DEFAULT_OLLAMA_MODEL;
+
+  return {
+    provider,
+    ollamaUrl: provider === 'ollama' ? parseSafeOllamaBaseUrl(rawOllamaUrl) : DEFAULT_OLLAMA_URL,
+    ollamaModel: rawOllamaModel.trim() || DEFAULT_OLLAMA_MODEL,
+  };
+}
+
+async function callOllamaChatStream(params: {
+  ollamaUrl: string;
+  model: string;
+  systemInstruction: string;
+  userPrompt: string;
+  formatJson?: boolean;
+  onToken: (text: string) => void;
+}): Promise<string> {
+  const response = await fetch(`${params.ollamaUrl}/api/chat`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model: params.model,
+      stream: true,
+      ...(params.formatJson ? { format: 'json' } : {}),
+      messages: [
+        { role: 'system', content: params.systemInstruction },
+        { role: 'user', content: params.userPrompt },
+      ],
+    }),
+  });
+
+  if (!response.ok || !response.body) {
+    let detail = '';
+    try {
+      detail = (await response.text()).slice(0, 220);
+    } catch {
+      // ignore
+    }
+    throw new Error(
+      `Local Ollama error (${response.status}) at ${params.ollamaUrl} for model "${params.model}".${detail ? ` ${detail}` : ' Check that Ollama is running and the model is pulled.'}`
+    );
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let fullText = '';
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop() ?? '';
+
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let parsed: {
+        message?: { content?: string };
+        response?: string;
+        error?: string;
+      };
+      try {
+        parsed = JSON.parse(trimmed) as {
+          message?: { content?: string };
+          response?: string;
+          error?: string;
+        };
+      } catch {
+        continue;
+      }
+      if (parsed.error) {
+        throw new Error(`Ollama error: ${parsed.error}`);
+      }
+      const token = parsed.message?.content ?? parsed.response ?? '';
+      if (token) {
+        fullText += token;
+        params.onToken(token);
+      }
+    }
+  }
+
+  if (buffer.trim()) {
+    try {
+      const parsed = JSON.parse(buffer.trim()) as {
+        message?: { content?: string };
+        response?: string;
+        error?: string;
+      };
+      if (parsed.error) {
+        throw new Error(`Ollama error: ${parsed.error}`);
+      }
+      const token = parsed.message?.content ?? parsed.response ?? '';
+      if (token) {
+        fullText += token;
+        params.onToken(token);
+      }
+    } catch {
+      // Ignore incomplete trailing fragment
+    }
+  }
+
+  return fullText;
 }
 
 interface TranscriptItem {
@@ -125,11 +302,15 @@ interface ProfilePayload {
   targetRole?: string;
   company?: string;
   resumeSummary?: string;
+  jobDescription?: string;
   referenceDocs?: string;
   preferredLanguage?: string;
   responseStyle?: string;
   spokenLanguage?: string;
   responseLanguage?: string;
+  aiProvider?: string;
+  ollamaBaseUrl?: string;
+  ollamaModel?: string;
 }
 
 function buildRoleFormattingDirective(
@@ -196,6 +377,7 @@ function buildInterviewSystemInstruction(
   const lang = profile?.preferredLanguage?.trim() || 'JavaScript / TypeScript';
   const style = profile?.responseStyle?.trim() || 'concise-bullets';
   const resume = profile?.resumeSummary?.trim() || '';
+  const jobDescription = profile?.jobDescription?.trim() || '';
   const referenceDocs = profile?.referenceDocs?.trim() || '';
   const spokenLanguage = profile?.spokenLanguage?.trim() || 'auto';
   const responseLanguage =
@@ -225,7 +407,8 @@ function buildInterviewSystemInstruction(
     'GROUNDING & REFERENCE VAULT PRIORITY (STRICT):',
     'Always prioritize facts, numbers, and examples from the user\'s referenceDocs and resumeSummary first before generating generic answers.',
     'Whenever the interviewer asks about company-specific details, latest frameworks, recent releases, or current market salary bands, use live Google Search grounding to cross-check real-time web facts so the answer is verified and accurate.',
-    referenceDocs ? `User Reference Answer Vault (referenceDocs — projects, cheat sheets, JD):\n${referenceDocs}` : '',
+    referenceDocs ? `User Reference Answer Vault (referenceDocs — projects, cheat sheets, prepped Q&As):\n${referenceDocs}` : '',
+    jobDescription ? `Target Job Description (jobDescription):\n${jobDescription}` : '',
     resume ? `User Resume Highlights (resumeSummary):\n${resume}` : '',
   ]
     .filter(Boolean)
@@ -241,15 +424,22 @@ function buildInterviewSystemInstruction(
     '- **Confident High-Value Negotiation Script:** Provide a 2-sentence script that avoids giving a low number first, asks for the role\'s budgeted band, and justifies top-of-band pay using Gravix Tech, BCG, and Deloitte credentials.',
   ].join('\n');
 
-  const structuredLayoutGuide = followUpAction
-    ? ''
-    : [
-        'STRUCTURED ANSWER LAYOUT (MANDATORY):',
-        'Format every response cleanly using these exact sections so the candidate can read and speak effortlessly:',
-        '- **Direct Answer:** 1–2 crisp lines to speak immediately.',
-        '- **Key Proof / Example:** 2–3 short bullet points grounded in the user\'s Reference Vault (`referenceDocs` / `resumeSummary`) or verified live search facts.',
-        `- **Code / Formula Block:** Include a clean, runnable fenced code block (or SQL query / Excel-DAX formula in ${lang}) ONLY when a technical, coding, SQL, Excel, or architecture question is asked; omit this section for pure behavioral, company, or salary questions.`,
-      ].join('\n');
+  const adaptiveAnswerEngineDirective = [
+    'UNIVERSAL ADAPTIVE ANSWER ENGINE & FORMATTING (MANDATORY):',
+    'Detect the question type automatically and format the response accordingly across all global IT roles (Software Engineering, Full-Stack, Data Analytics, Data Science/ML, DevOps/Cloud, Cybersecurity, QA, Product/UI-UX):',
+    '1. **Coding / SQL / Data / Spreadsheet Problems:** Output clean, optimal, copy-pasteable code/queries first, followed by a 2-bullet logic summary, Big-O complexity (where applicable), and 1 critical edge case (e.g. NULLs, concurrency, memory limits).',
+    '2. **System Design / Cloud / DevOps / Security:** Structure into Architecture Flow (bullet chain), Key Trade-offs, and Scalability/Security Safeguard.',
+    '3. **Behavioral / Managerial / Scenario Questions:** Format strictly using the STAR framework (Situation, Task, Action, Quantified Result) grounded dynamically in the active user\'s CopilotProfile (resumeSummary & referenceDocs).',
+    '4. **Conceptual / "X vs Y" Questions:** Give a crisp 1-line core definition, 3 high-impact differentiators, and a practical "When to choose which" rule.',
+    '',
+    'SPEAKABLE, NON-ROBOTIC DELIVERY STYLE:',
+    '- Never output walls of text or long paragraphs.',
+    '- Use ultra-scannable bullets (max 15 words per bullet) with bolded anchor keywords so the user can glance for 1 second and speak naturally without sounding like they are reading a script.',
+    `- Respect responseLanguage (${responseLanguage}) for conversational flow while keeping all technical keywords, code, and syntax in clean English.`,
+    '',
+    'NEXT LIKELY FOLLOW-UP ANTICIPATOR:',
+    '- At the bottom of every technical answer, append a single compact line formatted exactly as: `⚡ Watch Out For: [1-line prediction of the interviewer\'s #1 follow-up question + hint]`.',
+  ].join('\n');
 
   const roleDirective = buildRoleFormattingDirective(category, lang, mode);
 
@@ -265,14 +455,14 @@ function buildInterviewSystemInstruction(
   }
 
   return [
-    `You are Gravix Pulse, a high-precision grounded interview copilot assisting a candidate interviewing for "${role}" at "${company}".`,
+    `You are Gravix-Pulse, a high-precision grounded interview copilot assisting a candidate interviewing for "${role}" at "${company}".`,
     `Preferred coding / query language: ${lang}.`,
     groundingPriorityRule,
     salaryStipendEstimatorDirective,
     multilingualComprehensionGuide,
     languageGuide,
     `Style guidance: ${styleGuide}`,
-    structuredLayoutGuide,
+    adaptiveAnswerEngineDirective,
     roleDirective,
     'Respond directly without robotic disclaimers, meta-commentary, or "Here is an answer:" preambles.',
     followUpDirective,
@@ -282,9 +472,18 @@ function buildInterviewSystemInstruction(
 }
 
 function formatGeminiError(err: unknown): string {
+  if (err instanceof MissingApiKeyError) {
+    return MISSING_API_KEY_ERROR;
+  }
   const message = err instanceof Error ? err.message : String(err);
+  if (
+    message.includes('Could not load the default credentials') ||
+    message.includes('default credentials')
+  ) {
+    return MISSING_API_KEY_ERROR;
+  }
   if (message.includes('API_KEY_INVALID') || message.includes('PERMISSION_DENIED') || message.includes('403')) {
-    return 'Gemini API key is missing or invalid. Please check your key in Settings > Secrets.';
+    return 'Gemini API key is missing or invalid. Please check your key in Settings (⚙️).';
   }
   if (message.includes('RESOURCE_EXHAUSTED') || message.includes('429')) {
     return 'API rate limit reached. Please wait a moment and try again.';
@@ -301,27 +500,28 @@ export async function startServer(): Promise<http.Server> {
       ok: true,
       rooms: rooms.size,
       model: ACTIVE_GEMINI_MODEL,
-      hasServerKey: Boolean(process.env.GEMINI_API_KEY),
+      hasServerKey: Boolean((process.env.GEMINI_API_KEY || process.env.API_KEY || '').trim()),
     });
   });
 
   app.post('/api/diagnostics/check-gemini', async (req, res) => {
     const start = Date.now();
-    const customKey = req.header('x-gemini-api-key')?.trim();
-    const keySource = customKey ? 'custom-header' : 'server-env';
+    const { keySource } = resolveGeminiApiKey(req);
 
-    if (!customKey && !process.env.GEMINI_API_KEY) {
+    let ai: GoogleGenAI;
+    try {
+      ai = getGeminiClient(req);
+    } catch {
       res.status(400).json({
         ok: false,
         model: ACTIVE_GEMINI_MODEL,
-        keySource,
-        error: 'No Gemini API key configured. Add GEMINI_API_KEY in Secrets or enter a Custom API Key in Context Setup.',
+        keySource: 'none',
+        error: MISSING_API_KEY_ERROR,
       });
       return;
     }
 
     try {
-      const ai = getGeminiClient(req);
       const ping = await ai.models.generateContent({
         model: ACTIVE_GEMINI_MODEL,
         contents: 'Reply with exactly: OK',
@@ -341,6 +541,36 @@ export async function startServer(): Promise<http.Server> {
         keySource,
         latencyMs: Date.now() - start,
         error: formatGeminiError(err),
+      });
+    }
+  });
+
+  app.get('/api/ollama/tags', async (req, res) => {
+    try {
+      const baseUrlParam = typeof req.query.baseUrl === 'string' ? req.query.baseUrl : DEFAULT_OLLAMA_URL;
+      const ollamaUrl = parseSafeOllamaBaseUrl(baseUrlParam);
+      const response = await fetch(`${ollamaUrl}/api/tags`, { method: 'GET' });
+      if (!response.ok) {
+        res.status(502).json({
+          error: `Ollama returned HTTP ${response.status} at ${ollamaUrl}/api/tags.`,
+        });
+        return;
+      }
+      const data = (await response.json()) as {
+        models?: Array<{ name?: string; model?: string }>;
+      };
+      const models = Array.isArray(data.models)
+        ? Array.from(
+            new Set(
+              data.models.map((m) => (m.name || m.model || '').trim()).filter(Boolean)
+            )
+          )
+        : [];
+      res.json({ ok: true, models });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(502).json({
+        error: `Could not reach local Ollama server (${msg}). Make sure Ollama is running ("ollama serve").`,
       });
     }
   });
@@ -443,6 +673,24 @@ async function streamWithSearchGroundingFallback(
       return;
     }
 
+    let providerConfig: ReturnType<typeof resolveAiProviderConfig>;
+    try {
+      providerConfig = resolveAiProviderConfig(req, profile);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid Ollama URL.' });
+      return;
+    }
+
+    let ai: GoogleGenAI | null = null;
+    if (providerConfig.provider === 'gemini') {
+      try {
+        ai = getGeminiClient(req);
+      } catch {
+        res.status(400).json({ error: MISSING_API_KEY_ERROR });
+        return;
+      }
+    }
+
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
@@ -457,13 +705,29 @@ async function streamWithSearchGroundingFallback(
         .filter(Boolean)
         .join('\n\n');
 
-      const ai = getGeminiClient(req);
-      await streamWithSearchGroundingFallback(ai, userPrompt, systemInstruction, res);
+      if (providerConfig.provider === 'ollama') {
+        await callOllamaChatStream({
+          ollamaUrl: providerConfig.ollamaUrl,
+          model: providerConfig.ollamaModel,
+          systemInstruction,
+          userPrompt,
+          onToken: (text) => {
+            res.write(`data: ${JSON.stringify({ text })}\n\n`);
+          },
+        });
+      } else {
+        await streamWithSearchGroundingFallback(ai!, userPrompt, systemInstruction, res);
+      }
 
       res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
       res.end();
     } catch (err) {
-      const errorMsg = formatGeminiError(err);
+      const errorMsg =
+        providerConfig.provider === 'ollama'
+          ? err instanceof Error
+            ? `Local Ollama failed at ${providerConfig.ollamaUrl}: ${err.message}`
+            : 'Local Ollama request failed.'
+          : formatGeminiError(err);
       res.write(`data: ${JSON.stringify({ error: errorMsg })}\n\n`);
       res.end();
     }
@@ -490,6 +754,14 @@ async function streamWithSearchGroundingFallback(
       return;
     }
 
+    let ai: GoogleGenAI;
+    try {
+      ai = getGeminiClient(req);
+    } catch {
+      res.status(400).json({ error: MISSING_API_KEY_ERROR });
+      return;
+    }
+
     const cleanBase64 = imageBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
 
     res.setHeader('Content-Type', 'text/event-stream');
@@ -506,7 +778,6 @@ async function streamWithSearchGroundingFallback(
         .filter(Boolean)
         .join('\n\n');
 
-      const ai = getGeminiClient(req);
       await streamWithSearchGroundingFallback(
         ai,
         {
@@ -550,19 +821,24 @@ async function streamWithSearchGroundingFallback(
       return;
     }
 
+    let ai: GoogleGenAI;
+    try {
+      ai = getGeminiClient(req);
+    } catch {
+      res.status(400).json({ error: MISSING_API_KEY_ERROR });
+      return;
+    }
+
     const cleanBase64 = audioBase64.replace(/^data:audio\/[a-zA-Z0-9+.-]+(?:;codecs=[^;]+)?;base64,/, '');
 
     const langHint =
-      spokenLanguage === 'mr-IN'
-        ? 'Primary spoken language is Marathi (मराठी - transcribe accurately in Devanagari मराठी or Romanized Marathi as spoken, keeping English technical terms in English).'
+      spokenLanguage === 'mr-IN' || spokenLanguage === 'auto'
+        ? 'Transcribe this audio accurately. The speaker may use English, Hindi, Marathi, Hinglish (Hindi+English), or Menglish (Marathi+English). Preserve all technical English words (like Python, SQL, Django, Excel, Tableau, API, React, Docker) in English, and write Hindi/Marathi words clearly.'
         : spokenLanguage === 'hi-IN'
-          ? 'Primary spoken language is Hindi / Hinglish (transcribe spoken Hindi and Hinglish accurately while preserving English technical terms).'
-          : spokenLanguage === 'en-IN'
-            ? 'Primary spoken language is Indian English with software engineering, data, and Excel/SQL terminology.'
-            : 'Auto-detect among Marathi (Devanagari & Romanized Marathi), Hindi, Hinglish, and Indian English.';
+          ? 'Primary spoken language is Hindi / Hinglish. Transcribe accurately while keeping all technical terms in English.'
+          : 'Primary spoken language is Indian English with technical terminology.';
 
     try {
-      const ai = getGeminiClient(req);
       const response = await ai.models.generateContent({
         model: ACTIVE_GEMINI_MODEL,
         contents: {
@@ -574,7 +850,7 @@ async function streamWithSearchGroundingFallback(
               },
             },
             {
-              text: `${langHint} Explicitly recognize mixed Marathi + English (Devanagari मराठी + English technical terms), Hindi + English / Hinglish, and Indian English verbatim without garbling code-mixed speech. STRICT RULE: ALWAYS keep English technical, coding, data, and BI terms (e.g., Python, SQL, Django, FastAPI, Tableau, Power BI, Excel, XLOOKUP, DAX, Pandas, NumPy, React, TypeScript, API, REST, JOIN, NULL, Docker, microservice, latency, complexity) in crisp English ASCII spelling—NEVER transliterate technical names into Devanagari (for example write "मला Python, SQL आणि Tableau चा अनुभव आहे", NEVER "पायथन", "एसक्यूएल", or "टॅब्लो"). If there is only silence, clicks, or unintelligible background noise, reply with exactly [SILENCE].`,
+              text: `${langHint} STRICT RULE: ALWAYS keep English technical, coding, data, and BI terms (e.g., Python, SQL, Django, FastAPI, Tableau, Power BI, Excel, XLOOKUP, DAX, Pandas, NumPy, React, TypeScript, API, REST, JOIN, NULL, Docker, microservice, latency, complexity) in crisp English ASCII spelling—NEVER transliterate technical names into Devanagari or Hindi script. If there is only silence, clicks, or unintelligible background noise, reply with exactly [SILENCE].`,
             },
           ],
         },
@@ -600,6 +876,14 @@ async function streamWithSearchGroundingFallback(
       profile?: ProfilePayload;
     };
 
+    let ai: GoogleGenAI;
+    try {
+      ai = getGeminiClient(req);
+    } catch {
+      res.status(400).json({ error: MISSING_API_KEY_ERROR });
+      return;
+    }
+
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
@@ -617,7 +901,7 @@ async function streamWithSearchGroundingFallback(
           : 'English';
 
     const systemInstruction = [
-      `You are Gravix Pulse helping a candidate interviewing for "${role}" (role category: ${category}, primary stack: ${lang}) at "${company}" close the interview strongly.`,
+      `You are Gravix-Pulse helping a candidate interviewing for "${role}" (role category: ${category}, primary stack: ${lang}) at "${company}" close the interview strongly.`,
       `Output language: ${responseLanguage} (keep technical/stack terms like SQL, Python, DAX, ETL, CI/CD, microservices, latency, schema in crisp English).`,
       'Generate EXACTLY 2 sharp, insightful, role-relevant questions the candidate can ask the interviewer at the end of the call.',
       'Tailor them to the session transcript / topics discussed when available (or to their data stack, team workflow, architecture decisions, or 90-day project goals for this role).',
@@ -639,7 +923,6 @@ async function streamWithSearchGroundingFallback(
       .join('\n\n');
 
     try {
-      const ai = getGeminiClient(req);
       const stream = await ai.models.generateContentStream({
         model: ACTIVE_GEMINI_MODEL,
         contents: userPrompt,
@@ -719,6 +1002,217 @@ async function streamWithSearchGroundingFallback(
         keyTermsMarkdown: (rawTerms ?? '').trim() || '- Review the Q&A sections below for key technical concepts.',
       });
     } catch (err) {
+      if (err instanceof MissingApiKeyError) {
+        res.status(400).json({ error: MISSING_API_KEY_ERROR });
+        return;
+      }
+      res.status(500).json({ error: formatGeminiError(err) });
+    }
+  });
+
+  // Pre-Interview Resume vs. Job Description Gap Analyzer Endpoint
+  app.post('/api/ai/analyze-fit', async (req, res) => {
+    const body = req.body as {
+      resumeSummary?: string;
+      jobDescription?: string;
+      targetRoleCategory?: string;
+      targetRole?: string;
+      company?: string;
+      preferredLanguage?: string;
+      responseLanguage?: string;
+      aiProvider?: string;
+      ollamaBaseUrl?: string;
+      ollamaModel?: string;
+      profile?: ProfilePayload;
+    };
+
+    const resumeSummary = (body.resumeSummary ?? body.profile?.resumeSummary ?? '').trim();
+    const jobDescription = (body.jobDescription ?? body.profile?.jobDescription ?? '').trim();
+    const targetRoleCategory = (body.targetRoleCategory ?? body.profile?.targetRoleCategory ?? 'sde-dsa').trim();
+    const targetRole = (body.targetRole ?? body.profile?.targetRole ?? 'Software Engineer').trim();
+    const company = (body.company ?? body.profile?.company ?? 'Target Company').trim();
+    const preferredLanguage = (body.preferredLanguage ?? body.profile?.preferredLanguage ?? 'Python').trim();
+    const responseLanguage = (body.responseLanguage ?? body.profile?.responseLanguage ?? 'English').trim();
+
+    if (!resumeSummary || !jobDescription) {
+      res.status(400).json({
+        error: 'Please enter both your Resume Highlights and the Target Job Description before analyzing fit.',
+      });
+      return;
+    }
+
+    let providerConfig: ReturnType<typeof resolveAiProviderConfig>;
+    try {
+      providerConfig = resolveAiProviderConfig(req, body.profile, body);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid Ollama URL.' });
+      return;
+    }
+
+    let ai: GoogleGenAI | null = null;
+    if (providerConfig.provider === 'gemini') {
+      try {
+        ai = getGeminiClient(req);
+      } catch {
+        res.status(400).json({ error: MISSING_API_KEY_ERROR });
+        return;
+      }
+    }
+
+    const systemInstruction = [
+      `You are an elite technical hiring bar-raiser and interview coach analyzing candidate fit for "${targetRole}" (category: ${targetRoleCategory}, primary stack: ${preferredLanguage}) at "${company}".`,
+      'Compare the candidate resumeSummary objectively against the jobDescription and targetRoleCategory.',
+      'Calculate an honest 0-100 matchScore based on overlapping technical skills, domain alignment, and seniority.',
+      'Identify the TOP 3 specific skill gaps or weak/unproven areas from the JD that the interviewer is most likely to probe hard.',
+      `Generate 3 high-probability interview questions directly targeting those gaps and core JD requirements, paired with ready-to-speak, concise, authentic answers grounded in the candidate's actual resumeSummary (output language: ${responseLanguage}, keeping technical terms, code, SQL, and tools in crisp English).`,
+    ].join('\n');
+
+    const prompt = [
+      `Target Role Category: ${targetRoleCategory}`,
+      `Target Role Title: ${targetRole}`,
+      `Company: ${company}`,
+      `Candidate Resume Summary:\n${resumeSummary}`,
+      `Target Job Description:\n${jobDescription}`,
+    ].join('\n\n');
+
+    try {
+      let rawText = '';
+
+      if (providerConfig.provider === 'ollama') {
+        const jsonSchemaReminder = [
+          'Return ONLY valid JSON with this exact structure (no markdown fences, no commentary):',
+          '{"matchScore": 0-100 integer, "scoreSummary": "1 concise sentence", "skillGaps": [{"area": "string", "probeReason": "string"}], "predictedQuestions": [{"question": "string", "readyAnswer": "string"}]}',
+          'Provide exactly 3 items in skillGaps and exactly 3 items in predictedQuestions.',
+        ].join('\n');
+
+        rawText = await callOllamaChatStream({
+          ollamaUrl: providerConfig.ollamaUrl,
+          model: providerConfig.ollamaModel,
+          systemInstruction: `${systemInstruction}\n\n${jsonSchemaReminder}`,
+          userPrompt: prompt,
+          formatJson: true,
+          onToken: () => {
+            // Stream tokens into full JSON buffer
+          },
+        });
+      } else {
+        const response = await ai!.models.generateContent({
+          model: ACTIVE_GEMINI_MODEL,
+          contents: prompt,
+          config: {
+            systemInstruction,
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                matchScore: {
+                  type: Type.INTEGER,
+                  description: 'Objective resume-to-JD match percentage between 0 and 100.',
+                },
+                scoreSummary: {
+                  type: Type.STRING,
+                  description: 'One concise sentence summarizing overall readiness and key fit drivers.',
+                },
+                skillGaps: {
+                  type: Type.ARRAY,
+                  description: 'Top 3 skill gaps or weak areas the interviewer is likely to probe.',
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      area: {
+                        type: Type.STRING,
+                        description: 'Short label of the missing or weak skill/topic.',
+                      },
+                      probeReason: {
+                        type: Type.STRING,
+                        description: 'Why the interviewer will probe this and how to bridge it concisely.',
+                      },
+                    },
+                    required: ['area', 'probeReason'],
+                  },
+                },
+                predictedQuestions: {
+                  type: Type.ARRAY,
+                  description: '3 high-probability interview questions with tailored ready answers.',
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      question: {
+                        type: Type.STRING,
+                        description: 'Likely interview question grounded in the JD and gaps.',
+                      },
+                      readyAnswer: {
+                        type: Type.STRING,
+                        description: 'Concise, speakable, high-impact answer tailored to the candidate resume.',
+                      },
+                    },
+                    required: ['question', 'readyAnswer'],
+                  },
+                },
+              },
+              required: ['matchScore', 'scoreSummary', 'skillGaps', 'predictedQuestions'],
+            },
+          },
+        });
+
+        rawText = (response.text ?? '').trim();
+      }
+
+      const sanitizedJson = rawText
+        .trim()
+        .replace(/^```(?:json)?\s*/i, '')
+        .replace(/\s*```$/i, '')
+        .trim();
+
+      const parsed = JSON.parse(sanitizedJson) as {
+        matchScore?: number;
+        scoreSummary?: string;
+        skillGaps?: Array<{ area?: string; probeReason?: string }>;
+        predictedQuestions?: Array<{ question?: string; readyAnswer?: string }>;
+      };
+
+      const matchScore = Math.max(0, Math.min(100, Math.round(Number(parsed.matchScore) || 0)));
+      const scoreSummary = (parsed.scoreSummary ?? '').trim() || 'Fit analysis complete.';
+      const skillGaps = Array.isArray(parsed.skillGaps)
+        ? parsed.skillGaps
+            .filter((g) => g && (g.area || g.probeReason))
+            .slice(0, 3)
+            .map((g) => ({
+              area: (g.area ?? 'Gap Area').trim(),
+              probeReason: (g.probeReason ?? '').trim(),
+            }))
+        : [];
+      const predictedQuestions = Array.isArray(parsed.predictedQuestions)
+        ? parsed.predictedQuestions
+            .filter((q) => q && (q.question || q.readyAnswer))
+            .slice(0, 3)
+            .map((q) => ({
+              question: (q.question ?? 'Predicted Question').trim(),
+              readyAnswer: (q.readyAnswer ?? '').trim(),
+            }))
+        : [];
+
+      res.json({
+        ok: true,
+        analysis: {
+          matchScore,
+          scoreSummary,
+          skillGaps,
+          predictedQuestions,
+        },
+      });
+    } catch (err) {
+      if (err instanceof MissingApiKeyError) {
+        res.status(400).json({ error: MISSING_API_KEY_ERROR });
+        return;
+      }
+      if (providerConfig.provider === 'ollama') {
+        const msg = err instanceof Error ? err.message : String(err);
+        res.status(500).json({
+          error: `Local Ollama failed at ${providerConfig.ollamaUrl}: ${msg}`,
+        });
+        return;
+      }
       res.status(500).json({ error: formatGeminiError(err) });
     }
   });
@@ -866,7 +1360,7 @@ async function streamWithSearchGroundingFallback(
 
   return await new Promise<http.Server>((resolve) => {
     server.listen(PORT, '0.0.0.0', () => {
-      console.log(`Gravix Pulse server listening on http://0.0.0.0:${PORT}`);
+      console.log(`Gravix-Pulse server listening on http://0.0.0.0:${PORT}`);
       resolve(server);
     });
   });

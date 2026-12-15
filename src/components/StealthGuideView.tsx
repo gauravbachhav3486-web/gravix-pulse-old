@@ -102,7 +102,7 @@ app.whenReady().then(() => {
           <div className="space-y-1">
             <h2 className="text-base font-semibold text-white">Optional Native Stealth Launcher (main.js)</h2>
             <p className="text-xs text-slate-400">
-              Runs Gravix Pulse inside an OS-excluded always-on-top window invisible to Zoom, Meet, Teams, and OBS.
+              Runs Gravix-Pulse inside an OS-excluded always-on-top window invisible to Zoom, Meet, Teams, and OBS.
             </p>
           </div>
           <button
