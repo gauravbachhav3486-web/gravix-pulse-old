@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import { ChevronDown, ChevronUp, KeyRound, Mic, Search, Settings, Sliders, X } from 'lucide-react';
+import { AppInstallButtons } from './AppInstallButtons';
 
 interface QuickStartFaqModalProps {
   isElectron: boolean;
@@ -168,6 +169,17 @@ export function QuickStartFaqModal({
               <span className="text-emerald-300">&ldquo;Share tab audio&rdquo;</span>) for instant answers.
             </p>
           </div>
+        </div>
+
+        {/* Desktop .exe Download & 1-Click Web App Install */}
+        <div className="rounded-xl border border-white/10 bg-black/30 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="space-y-0.5">
+            <div className="text-xs font-semibold text-white">Desktop App &amp; 1-Click Install</div>
+            <p className="text-[11px] text-slate-400">
+              Install as a standalone browser app or download the OS-stealth Windows desktop installer.
+            </p>
+          </div>
+          <AppInstallButtons compact />
         </div>
 
         {/* Searchable 7-Question FAQ Accordion */}

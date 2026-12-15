@@ -101,7 +101,7 @@ function DesktopApp() {
   useEffect(() => {
     document.title = isCamouflaged
       ? 'Array.prototype.reduce() - JavaScript | MDN'
-      : 'Gravix-Pulse — Stealth AI Interview & Coding Copilot';
+      : 'Gravix-Pulse — Real-Time AI Copilot';
   }, [isCamouflaged]);
 
   // Global panic hide hotkeys: Ctrl+Shift+H or double-tap Esc

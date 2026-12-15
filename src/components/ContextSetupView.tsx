@@ -24,6 +24,7 @@ import type {
   SpokenLanguage,
 } from '../types/copilot';
 import { analyzeResumeVsJdFit, fetchOllamaInstalledModels } from '../utils/aiStream';
+import { AppInstallButtons } from './AppInstallButtons';
 import {
   loadCustomApiKey,
   loadLastFitAnalysis,
@@ -295,6 +296,17 @@ export function ContextSetupView({ profile, onUpdateProfile, onBackToHud }: Cont
         >
           Return to Live HUD
         </button>
+      </div>
+
+      {/* Windows Desktop Download & 1-Click Web App Install */}
+      <div className="rounded-xl border border-indigo-500/25 bg-[#111620] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="space-y-0.5">
+          <h2 className="text-xs font-semibold text-white">Desktop Installer &amp; 1-Click Web App</h2>
+          <p className="text-xs text-slate-400">
+            Get the native Windows (.exe) stealth overlay or install Gravix-Pulse directly from your browser.
+          </p>
+        </div>
+        <AppInstallButtons />
       </div>
 
       {/* Quick Role Category Cards */}
