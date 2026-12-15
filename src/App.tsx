@@ -444,7 +444,13 @@ function DesktopApp() {
             position: 'fixed',
             top: isElectron
               ? '54px'
-              : `${Math.min(Math.max(56, (hudPos?.y ?? 4) + 54), Math.max(56, window.innerHeight - 360))}px`,
+              : `${Math.min(
+                  Math.max(
+                    window.innerWidth < 640 ? 94 : 56,
+                    (hudPos?.y ?? 4) + (window.innerWidth < 640 ? 92 : 54)
+                  ),
+                  Math.max(94, window.innerHeight - 320)
+                )}px`,
             left: '50%',
             transform: 'translateX(-50%)',
             zIndex: 9998,
@@ -593,7 +599,13 @@ function DesktopApp() {
           topOffsetPx={
             isElectron
               ? 54
-              : Math.min(Math.max(56, (hudPos?.y ?? 4) + 54), Math.max(56, window.innerHeight - 360))
+              : Math.min(
+                  Math.max(
+                    window.innerWidth < 640 ? 94 : 56,
+                    (hudPos?.y ?? 4) + (window.innerWidth < 640 ? 92 : 54)
+                  ),
+                  Math.max(94, window.innerHeight - 320)
+                )
           }
           onDismiss={handleDismissHelp}
           onOpenSettings={handleOpenSettingsFromHelp}

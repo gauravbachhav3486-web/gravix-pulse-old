@@ -41,7 +41,7 @@ export function AppInstallButtons({ compact = false }: AppInstallButtonsProps) {
           href={WINDOWS_RELEASES_URL}
           target="_blank"
           rel="noopener noreferrer"
-          className={`hidden md:inline-flex items-center gap-1.5 font-medium text-white bg-indigo-600 hover:bg-indigo-500 rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+          className={`inline-flex items-center gap-1.5 font-medium text-white bg-indigo-600 hover:bg-indigo-500 rounded-lg transition-colors whitespace-nowrap shrink-0 ${
             compact ? 'h-8 px-3 text-xs' : 'px-3.5 py-2 text-xs'
           }`}
         >
@@ -54,10 +54,10 @@ export function AppInstallButtons({ compact = false }: AppInstallButtonsProps) {
           <button
             type="button"
             onClick={() => void handleInstallWebApp()}
-            className={`inline-flex w-full md:w-auto items-center justify-center gap-1.5 font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`inline-flex items-center justify-center gap-1.5 font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               isInstallable
-                ? 'text-white bg-indigo-600 hover:bg-indigo-500 border-indigo-400/40 md:text-emerald-200 md:bg-emerald-600/25 md:hover:bg-emerald-600/35 md:border-emerald-400/40'
-                : 'text-white bg-indigo-600 hover:bg-indigo-500 border-indigo-400/40 md:text-slate-200 md:bg-white/5 md:hover:bg-white/10 md:border-white/15'
+                ? 'text-emerald-200 bg-emerald-600/25 hover:bg-emerald-600/35 border-emerald-400/40'
+                : 'text-slate-200 bg-white/5 hover:bg-white/10 border-white/15'
             } ${compact ? 'h-8 px-3 text-xs' : 'px-3.5 py-2 text-xs'}`}
           >
             <AppWindow className="w-3.5 h-3.5" />
